@@ -1,0 +1,13 @@
+{
+    "auditLog": "logs\\audit.jsonl",
+    "auditMaxBytes": 5242880,
+    "auditRetentionDays": 30,
+    "confirmTokenTtlSec": 600,
+    "readRoots": [
+        "C:\\AgentBridge\\workspace",
+        "D:\\shared\\readonly"
+    ],
+    "writeRoots": [
+        "C:\\AgentBridge\\workspace"
+    ]
+}

@@ -1,0 +1,6 @@
+config.json
+.staging/
+.state/
+logs/
+__pycache__/
+*.bridge-tmp
