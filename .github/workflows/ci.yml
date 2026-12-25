@@ -1,0 +1,61 @@
+name: ci
+
+"on":
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-powershell:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse all .ps1 (PS 5.1 parser)
+        shell: powershell
+        run: |
+          $failed = $false
+          Get-ChildItem tools -Filter *.ps1 | ForEach-Object {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              $_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors -and $errors.Count -gt 0) {
+              $failed = $true
+              $errors | ForEach-Object { Write-Host "$($_.Extent.File): $($_.Message)" }
+            } else { Write-Host "parse ok: $($_.Name)" }
+          }
+          if ($failed) { exit 1 }
+      - name: SelfTests
+        shell: powershell
+        run: |
+          $failed = $false
+          foreach ($t in @('status','search','uitree','shot')) {
+            $out = powershell -NoProfile -ExecutionPolicy Bypass -File "tools\$t.ps1" -SelfTest
+            Write-Host "$t exit=$LASTEXITCODE $out"
+            if ($LASTEXITCODE -ne 0 -or ($out | ConvertFrom-Json).ok -ne $true) { $failed = $true }
+          }
+          foreach ($t in @('recv','send','fileops')) {
+            $out = powershell -NoProfile -ExecutionPolicy Bypass -File "tools\$t.ps1" -Mode SelfTest
+            Write-Host "$t exit=$LASTEXITCODE $out"
+            if ($LASTEXITCODE -ne 0 -or ($out | ConvertFrom-Json).ok -ne $true) { $failed = $true }
+          }
+          if ($failed) { exit 1 }
+
+  python-and-docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Python compile + JSON parse
+        run: |
+          python3 -m py_compile tools/agent-transfer.py
+          python3 -c "import json; json.load(open('tools/config.example.json'))"
+      - name: Version consistency
+        run: |
+          grep -q "BridgeVersion = '2.1.2'" tools/common.ps1
+          grep -q 'VERSION = "2.1.2"' tools/agent-transfer.py
+          ! grep -rn 'v2\.1\.1\|0\.3\.1' tools/ --include='*.ps1' --include='*.py' | grep -v CHANGELOG
+      - name: Leak scan (personal paths / keys / tokens)
+        run: |
+          ! grep -rnE 'C:\\\\Users\\\\|/home/[a-z]|BEGIN [A-Z ]*PRIVATE KEY|100\.[0-9]+\.[0-9]+\.[0-9]+' \
+            --include='*.md' --include='*.ps1' --include='*.py' --include='*.json' .
