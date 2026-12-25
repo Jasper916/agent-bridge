@@ -1,10 +1,16 @@
-# agent-bridge uitree v2.1.0 - read a window's UI Automation control tree
+# agent-bridge uitree v2.1.2 - read a window's UI Automation control tree
 # as structured JSON (read-only). Replaces most screenshots for acceptance.
+# Sensitive read: returns control names/titles of arbitrary windows and is
+# NOT bounded by readRoots; there is no human-confirmation gate in the
+# tool - the orchestrator must only call it when a human asked for or
+# agreed to UI inspection. See README "security model".
 # SSH sessions live in Session 0 and cannot see the desktop, so when run
 # from Session 0 this tool dispatches itself into the interactive session
 # via a one-time scheduled task (removed right after) and relays the JSON.
-# Select window by -ProcessName and/or -WindowTitle (substring); default is
-# the foreground window. Depth/node caps prevent runaway trees.
+# Arguments travel in a JSON file under .state, never spliced into a
+# command line. Select window by -ProcessName and/or -WindowTitle
+# (substring); default is the foreground window. Depth/node caps prevent
+# runaway trees.
 param(
   [string]$ProcessName = '',
   [string]$WindowTitle = '',
@@ -12,11 +18,36 @@ param(
   [int]$MaxNodes = 500,
   [switch]$SelfTest,
   [switch]$Inner,
-  [string]$ResultPath = ''
+  [string]$ResultPath = '',
+  [string]$ArgsFile = ''
 )
 . (Join-Path $PSScriptRoot 'common.ps1')
 $Version = $script:BridgeVersion
-if ($SelfTest) { Out-Json @{tool='uitree'; version=$Version; ok=$true}; exit 0 }
+$ErrorActionPreference = 'Stop'
+if ($SelfTest) { Out-SelfTest 'uitree' }
+$cfg = Get-BridgeConfig
+if (-not $cfg) {
+  Write-Audit 'uitree' 'query' @{} 'error:config_missing'
+  Out-Error 'uitree' 'config_missing' 'config.json missing/invalid next to tools (roots must be absolute paths)'; exit 1
+}
+$dispatched = $false
+if ($ArgsFile) {
+  $a = Read-DispatchArgs $ArgsFile
+  if (-not $a) {
+    Write-Audit 'uitree' 'query' @{} 'denied:bad_args_path'
+    Out-Error 'uitree' 'bad_args_path' 'args file must be a readable JSON file inside .state'; exit 1
+  }
+  $dispatched = $true
+  if ($a.PSObject.Properties.Name -contains 'ProcessName') { $ProcessName = [string]$a.ProcessName }
+  if ($a.PSObject.Properties.Name -contains 'WindowTitle') { $WindowTitle = [string]$a.WindowTitle }
+  if ($a.PSObject.Properties.Name -contains 'MaxDepth') { $MaxDepth = [int]$a.MaxDepth }
+  if ($a.PSObject.Properties.Name -contains 'MaxNodes') { $MaxNodes = [int]$a.MaxNodes }
+  if ($a.PSObject.Properties.Name -contains 'ResultPath') { $ResultPath = [string]$a.ResultPath }
+}
+if ($ResultPath -and -not (Test-StatePath $ResultPath)) {
+  Write-Audit 'uitree' 'query' @{} 'denied:bad_result_path'
+  Out-Error 'uitree' 'bad_result_path' 'result path must be inside .state'; exit 1
+}
 if ($MaxDepth -lt 1) { $MaxDepth = 1 }; if ($MaxDepth -gt 12) { $MaxDepth = 12 }
 if ($MaxNodes -lt 1) { $MaxNodes = 1 }; if ($MaxNodes -gt 5000) { $MaxNodes = 5000 }
 
@@ -46,7 +77,10 @@ public static class BridgeWin32 {
       $proc = ''
       try { $proc = (Get-Process -Id $w.Current.ProcessId -ErrorAction Stop).ProcessName } catch { }
       if ($ProcessName -and $proc -ne $ProcessName) { continue }
-      if ($WindowTitle -and $name -notlike "*$WindowTitle*") { continue }
+      # Plain substring, NOT -like: a title containing * ? [ ] must not
+      # act as a wildcard and match a different (sensitive) window.
+      if ($WindowTitle -and $name.IndexOf($WindowTitle,
+          [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
       $target = $w; break
     }
   }
@@ -62,11 +96,15 @@ public static class BridgeWin32 {
     $cur = $el.Current
     $name = [string]$cur.Name
     if ($name.Length -gt 200) { $name = $name.Substring(0,200) }
+    $aid = [string]$cur.AutomationId
+    if ($aid.Length -gt 200) { $aid = $aid.Substring(0,200) }
+    $cls = [string]$cur.ClassName
+    if ($cls.Length -gt 200) { $cls = $cls.Substring(0,200) }
     $node = [ordered]@{
       type = ($cur.ControlType.ProgrammaticName -replace '^ControlType\.','')
       name = $name
-      automationId = [string]$cur.AutomationId
-      className = [string]$cur.ClassName
+      automationId = $aid
+      className = $cls
       enabled = [bool]$cur.IsEnabled
       offscreen = [bool]$cur.IsOffscreen
     }
@@ -96,30 +134,38 @@ public static class BridgeWin32 {
 
 $session = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
 if ($Inner -or $session -ne 0) {
-  $result = Invoke-UiTree
+  try { $result = Invoke-UiTree }
+  catch {
+    $result = [ordered]@{tool='uitree'; version=$Version; ok=$false;
+      error='query_failed'; message=$_.Exception.Message}
+  }
+  $json = $result | ConvertTo-Json -Compress -Depth 30
   if ($ResultPath) {
-    $result | ConvertTo-Json -Compress -Depth 30 |
-      Set-Content -LiteralPath $ResultPath -Encoding UTF8
-  } else { Out-Json $result 30 }
-  exit 0
+    Write-ResultJson $ResultPath $json
+  } else { $json }
+  # A dispatched inner run is audited by the outer process with the actual
+  # result; a direct/manual run audits itself here.
+  if (-not $dispatched) {
+    Write-Audit 'uitree' 'query' @{process=$ProcessName; title=$WindowTitle} (Get-ResultAuditTag $json)
+  }
+  if ($result.ok) { exit 0 } else { exit 1 }
 }
 # Session 0: dispatch into the interactive session and relay the result.
-$cfg = Get-BridgeConfig
-if (-not $cfg) { Out-Error 'uitree' 'config_missing' 'config.json not found next to tools'; exit 1 }
 $jobId = [guid]::NewGuid().ToString('N').Substring(0,8)
-$stateDir = Join-Path $PSScriptRoot '.state'
-if (-not (Test-Path $stateDir)) { New-Item -ItemType Directory -Force -Path $stateDir | Out-Null }
-$resultFile = Join-Path $stateDir "uitree-$jobId.json"
+$resultFile = Join-Path (Get-BridgeStateDir) "uitree-$jobId.json"
 $self = Join-Path $PSScriptRoot 'uitree.ps1'
-$argLine = "-Inner -ResultPath `"$resultFile`" -MaxDepth $MaxDepth -MaxNodes $MaxNodes"
-if ($ProcessName) { $argLine += " -ProcessName `"$ProcessName`"" }
-if ($WindowTitle) { $argLine += " -WindowTitle `"$WindowTitle`"" }
-$ok = Invoke-InteractiveDispatch "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$self`" $argLine" $resultFile 60
+$dispatchArgs = @{
+  ProcessName = $ProcessName; WindowTitle = $WindowTitle
+  MaxDepth = $MaxDepth; MaxNodes = $MaxNodes; ResultPath = $resultFile
+}
+$ok = Invoke-InteractiveDispatch $self $dispatchArgs $resultFile 60
 if (-not $ok) {
   Write-Audit 'uitree' 'query' @{process=$ProcessName; title=$WindowTitle} 'error:dispatch_timeout'
   Out-Error 'uitree' 'dispatch_timeout' 'interactive dispatch produced no result in 60s'; exit 1
 }
-$json = Get-Content -LiteralPath $resultFile -Raw -Encoding UTF8
+$json = (Get-Content -LiteralPath $resultFile -Raw -Encoding UTF8).Trim()
 Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue
-Write-Audit 'uitree' 'query' @{process=$ProcessName; title=$WindowTitle} 'ok'
-$json.Trim()
+$tag = Get-ResultAuditTag $json
+Write-Audit 'uitree' 'query' @{process=$ProcessName; title=$WindowTitle} $tag
+$json
+if ($tag -ne 'ok') { exit 1 }

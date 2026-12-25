@@ -1,13 +1,25 @@
-# agent-bridge status v2.1.0 - structured system status as JSON (read-only)
+# agent-bridge status v2.1.2 - structured system status as JSON (read-only).
+# Sensitive read: exposes hostname and listening ports; see README.
 param([switch]$SelfTest)
 . (Join-Path $PSScriptRoot 'common.ps1')
 $Version = $script:BridgeVersion
-if ($SelfTest) { Out-Json @{tool='status'; version=$Version; ok=$true}; exit 0 }
+$ErrorActionPreference = 'Stop'
+if ($SelfTest) { Out-SelfTest 'status' }
+$cfg = Get-BridgeConfig
+if (-not $cfg) {
+  Write-Audit 'status' 'query' @{} 'error:config_missing'
+  Out-Error 'status' 'config_missing' 'config.json missing/invalid next to tools (roots must be absolute paths)'; exit 1
+}
 $os = Get-CimInstance Win32_OperatingSystem
 $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
 $disks = @(Get-PSDrive -PSProvider FileSystem | ForEach-Object {
-  @{drive=$_.Name; usedGB=[math]::Round($_.Used/1GB,2); freeGB=[math]::Round($_.Free/1GB,2)} })
+  # Used/Free are $null for some network/removable drives.
+  @{drive=$_.Name
+    usedGB=$(if ($null -ne $_.Used) { [math]::Round($_.Used/1GB,2) } else { $null })
+    freeGB=$(if ($null -ne $_.Free) { [math]::Round($_.Free/1GB,2) } else { $null })} })
 $listen = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+  Select-Object -ExpandProperty LocalPort -Unique | Sort-Object)
+$listenUdp = @(Get-NetUDPEndpoint -ErrorAction SilentlyContinue |
   Select-Object -ExpandProperty LocalPort -Unique | Sort-Object)
 $svcs = @{}
 foreach ($n in @('sshd','Tailscale')) {
@@ -26,5 +38,6 @@ Out-Json ([ordered]@{
   disks=$disks
   processCount=@(Get-Process).Count
   listeningPorts=$listen
+  listeningUdpPorts=$listenUdp
   services=$svcs
 })

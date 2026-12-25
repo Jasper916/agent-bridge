@@ -1,4 +1,4 @@
-# agent-bridge send v2.1.0 - split a file into staging chunks for pull.
+# agent-bridge send v2.1.2 - split a file into staging chunks for pull.
 # Source must be inside config readRoots. Returns per-chunk SHA256 list so
 # the pulling side can verify each chunk and re-fetch only bad ones.
 # Modes: Split | Cleanup (staging only) | SelfTest
@@ -11,13 +11,23 @@ param(
 . (Join-Path $PSScriptRoot 'common.ps1')
 $Version = $script:BridgeVersion
 $ErrorActionPreference = 'Stop'
-if ($Mode -eq 'SelfTest') { Out-Json @{tool='send'; version=$Version; ok=$true}; exit 0 }
+if ($Mode -eq 'SelfTest') { Out-SelfTest 'send' }
 $cfg = Get-BridgeConfig
-if (-not $cfg) { Out-Error 'send' 'config_missing' 'config.json not found next to tools'; exit 1 }
+if (-not $cfg) {
+  Write-Audit 'send' $Mode @{} 'error:config_missing'
+  Out-Error 'send' 'config_missing' 'config.json missing/invalid next to tools (roots must be absolute paths)'; exit 1
+}
+if ($ChunkSize -lt 1024 -or $ChunkSize -gt 16777216) {
+  Write-Audit 'send' $Mode @{} 'denied:bad_params'
+  Out-Error 'send' 'bad_params' 'ChunkSize must be 1024..16777216'; exit 1
+}
 $stageRoot = Join-Path $PSScriptRoot '.staging'
 
 if ($Mode -eq 'Cleanup') {
-  if ($Id -notmatch '^[0-9a-f]{64}$') { Out-Error 'send' 'bad_id' 'id must be a sha256 hex string'; exit 1 }
+  if ($Id -notmatch '^[0-9a-f]{64}\z') {
+    Write-Audit 'send' 'Cleanup' @{} 'denied:bad_id'
+    Out-Error 'send' 'bad_id' 'id must be a sha256 hex string'; exit 1
+  }
   $stage = Join-Path $stageRoot $Id
   if (Test-Path $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
   Write-Audit 'send' 'Cleanup' @{id=$Id} 'ok'
@@ -29,24 +39,42 @@ if (-not (Test-PathAllowed $Path $cfg.readRoots)) {
   Write-Audit 'send' 'Split' @{path=$Path} 'denied:not_allowlisted'
   Out-Error 'send' 'not_allowlisted' "path is outside readRoots: $Path"; exit 1
 }
-$item = Get-Item -LiteralPath $Path
+$item = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+if (-not $item) {
+  Write-Audit 'send' 'Split' @{path=$Path} 'error:not_found'
+  Out-Error 'send' 'not_found' "not found: $Path"; exit 1
+}
+if ($item.PSIsContainer) {
+  Write-Audit 'send' 'Split' @{path=$Path} 'error:is_directory'
+  Out-Error 'send' 'is_directory' 'path is a directory, not a file'; exit 1
+}
 $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLower()
 $count = if ($item.Length -eq 0) { 0 } else { [int][math]::Ceiling($item.Length / $ChunkSize) }
 $stage = Join-Path $stageRoot $hash
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 $chunkHashes = @()
 $fs = [IO.File]::OpenRead($item.FullName)
+$sha256 = [Security.Cryptography.SHA256]::Create()
 try {
   for ($i = 0; $i -lt $count; $i++) {
     $len = [int][math]::Min([long]$ChunkSize, $item.Length - [long]$i * $ChunkSize)
     $buf = New-Object byte[] $len
     $read = 0
     while ($read -lt $len) { $n = $fs.Read($buf, $read, $len - $read); if ($n -le 0) { break }; $read += $n }
+    if ($read -ne $len) {
+      # Source shrank mid-split: never pad with zeros and call it a chunk.
+      Write-Audit 'send' 'Split' @{path=$item.FullName} 'error:source_changed'
+      Out-Error 'send' 'source_changed' 'source file changed size during Split; re-run'; exit 1
+    }
     $cpath = Join-Path $stage ("chunk-{0:D6}" -f $i)
     [IO.File]::WriteAllBytes($cpath, $buf)
-    $chunkHashes += (Get-FileHash -LiteralPath $cpath -Algorithm SHA256).Hash.ToLower()
+    # Hash the in-memory buffer instead of re-reading the chunk file.
+    $chunkHashes += ([BitConverter]::ToString($sha256.ComputeHash($buf)) -replace '-', '').ToLower()
   }
-} finally { $fs.Close() }
+} finally { $fs.Close(); $sha256.Dispose() }
+# Staging now holds a full copy of the source until Cleanup; the driver
+# cleans up after a verified pull, abandoned pulls leave the copy behind
+# (documented in README - delete .staging/<sha> manually if needed).
 Write-Audit 'send' 'Split' @{path=$item.FullName; size=$item.Length} 'ok'
 Out-Json ([ordered]@{tool='send'; version=$Version; ok=$true; path=$item.FullName;
   size=$item.Length; chunkSize=$ChunkSize; chunks=$count; sha256=$hash;
