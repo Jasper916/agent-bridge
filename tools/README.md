@@ -1,5 +1,9 @@
 # tools
 
+> Language note: this file and the code comments are in English; the
+> main documentation (top-level README, docs/setup.md) is in Chinese.
+> 本文件与代码注释为英文，主文档（顶层 README、docs/setup.md）为中文。
+
 Copy this folder to the Windows machine, duplicate `config.example.json`
 as `config.json`, and fill in your allowlisted roots. `config.json`,
 `.staging/`, `.state/` and `logs/` are gitignored and must never be
@@ -10,21 +14,57 @@ committed.
 - `recv.ps1` / `send.ps1` — chunked resumable transfer endpoints
 - `fileops.ps1` — guarded delete (PlanDelete → Delete with token)
 - `uitree.ps1` — UI Automation control tree of a window as JSON (read-only,
-  depth/node capped); replaces most screenshots for acceptance
-- `shot.ps1` — on-demand screenshot to a temp PNG inside writeRoots; pull it
-  back, verify, then delete via fileops. Visual acceptance only
-- `agent-transfer.py` — agent-side push/pull driver
+  depth/node capped); replaces most screenshots for acceptance.
+  Sensitive read: arbitrary windows, not bounded by readRoots
+- `shot.ps1` — on-demand screenshot to a NEW temp PNG inside writeRoots
+  (default: first writeRoot's `.agent-bridge-tmp\`; an existing explicit
+  `-OutPath` is refused, never overwritten); pull it back, verify, then
+  delete via fileops. Visual acceptance only. Sensitive read: real
+  screen pixels, not bounded by readRoots
+- `agent-transfer.py` — agent-side push/pull driver (same version as the
+  tool layer). Push refuses to overwrite without `--yes-overwrite`;
+  `--max-chunks N` is a test hook (transfer at most N chunks, skip
+  finalize, to simulate interruption)
 
 `uitree`/`shot` note: SSH sessions run in Session 0 and cannot see the
 desktop, so from Session 0 they dispatch themselves into the interactive
 session via a one-time scheduled task (created, started, unregistered;
-nothing resident). The task action goes through `cmd.exe` because some
-endpoint policies block scheduled tasks pointing straight at
-`powershell.exe`. Window capture copies screen pixels, so occluding
-windows appear in the image; the tools never bring windows to the front.
+nothing resident). Arguments travel in a JSON file under `.state/` and
+the task command is `powershell.exe -EncodedCommand <base64>` (via
+`cmd.exe`, because some endpoint policies block scheduled tasks pointing
+straight at `powershell.exe`), so window titles / process names / tools
+paths containing quotes, `&`, `%` or spaces cannot break out into a
+command line. The hidden `-ResultPath`/`-ArgsFile` parameters are
+confined to `.state/`. Window capture copies screen pixels, so
+occluding windows appear in the image; the tools never bring windows to
+the front.
 
-Confirm-gate contract for orchestrators: a write/delete is a two-step
-flow. Step 1 (Query/PlanDelete) returns the plan plus a one-time
-`confirmToken`; surface the plan to a human when it overwrites or
-deletes. Step 2 (Finalize/Delete) must pass the token back. Tokens are
-bound to action+target, expire (default 600s), and cannot be replayed.
+Confirm-gate contract for orchestrators: landing writes and deletes are
+a two-step flow. Step 1 (Query/PlanDelete) returns the plan plus a
+one-time `confirmToken`; step 2 (Finalize/Delete) must pass the token
+back. Tokens are bound to action+target+plan digest (write: size +
+content hash + overwrite flag; delete: size + mtime), expire (default
+600s), cannot be replayed, and the token store is file-locked against
+concurrent callers. If the target changes after step 1, the token is
+invalid and you must re-plan. The token proves the calling PROGRAM saw
+the plan, not that a human approved it: surface overwrite/delete plans
+to a human before step 2 (`agent-transfer.py` enforces this for
+overwrite via `--yes-overwrite`). Exceptions, declared: staging
+writes/cleanup and shot's new-file-only PNG do not go through the gate
+(see docs/setup.md).
+
+Full parameter signatures for every tool are in the top-level README
+tool list; `agent-transfer.py --help` documents the driver. SelfTest
+exits nonzero when `ok:false`. It only proves a script loads and its
+allowlist/path logic checks pass -
+it does not validate config, desktop dispatch, or transfer. Requires
+Windows PowerShell 5.1 (powershell.exe); pwsh 7 is untested. Roots in
+config.json must be absolute paths.
+
+Scope honesty: this layer is orchestration discipline / mistake-proofing,
+not a security boundary - whoever holds the SSH key equals that Windows
+user and can bypass allowlists, gates and audit. Audit is best effort:
+main calls are logged (including refusals, with the inner result for
+dispatched uitree/shot; rotation is size-triggered and capped by
+retention days plus at most 5 rotated copies), SelfTest is not, and an audit write failure
+goes to stderr instead of failing silently or breaking the call.

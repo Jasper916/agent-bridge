@@ -4,3 +4,13 @@ config.json
 logs/
 __pycache__/
 *.bridge-tmp
+*.bridge-tmp-*
+.agent-bridge-tmp/
+# Screenshots and credentials must never be committed by accident.
+*.png
+*.pem
+*.key
+id_*
+.env
+.env.*
+*.log
