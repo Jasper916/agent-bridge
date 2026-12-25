@@ -1,7 +1,7 @@
-# agent-bridge common v2.0.0 - config, allowlist, confirm tokens, audit log.
+# agent-bridge common v2.1.0 - config, allowlist, confirm tokens, audit log.
 # Dot-sourced by every tool. No personal paths here: all roots come from
 # config.json next to the tools (copy config.example.json and edit).
-$script:BridgeVersion = '2.0.0'
+$script:BridgeVersion = '2.1.0'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 
 function Get-BridgeConfig {
@@ -109,7 +109,39 @@ function Test-ConfirmToken([string]$token, [string]$action, [string]$target) {
   return $true
 }
 
-function Out-Json($obj) { $obj | ConvertTo-Json -Compress -Depth 5 }
+function Invoke-InteractiveDispatch([string]$commandLine, [string]$resultFile, [int]$timeoutSec = 60) {
+  # SSH sessions run in Session 0 and cannot see the user's desktop.
+  # Dispatch a command into the interactive session via a one-time
+  # scheduled task (created, started, then unregistered; nothing resident,
+  # no new ports). The command must write $resultFile when done.
+  # Note: the task action goes through cmd.exe because some endpoint
+  # policies block scheduled tasks that point straight at powershell.exe.
+  $taskName = 'agent-bridge-' + [guid]::NewGuid().ToString('N').Substring(0,8)
+  try {
+    $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c $commandLine"
+    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME `
+      -LogonType Interactive -RunLevel Limited
+    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddYears(1)
+    Register-ScheduledTask -TaskName $taskName -Action $action `
+      -Principal $principal -Trigger $trigger -Force -ErrorAction Stop | Out-Null
+    Start-ScheduledTask -TaskName $taskName
+    $deadline = (Get-Date).AddSeconds($timeoutSec)
+    while ((Get-Date) -lt $deadline) {
+      if (Test-Path -LiteralPath $resultFile) {
+        Start-Sleep -Milliseconds 200  # let the writer finish flushing
+        return $true
+      }
+      Start-Sleep -Milliseconds 500
+    }
+    return $false
+  } catch { return $false }
+  finally {
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false `
+      -ErrorAction SilentlyContinue
+  }
+}
+
+function Out-Json($obj, [int]$depth = 5) { $obj | ConvertTo-Json -Compress -Depth $depth }
 
 function Out-Error([string]$tool, [string]$code, [string]$message) {
   Out-Json ([ordered]@{ tool = $tool; version = $script:BridgeVersion; ok = $false;

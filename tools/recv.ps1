@@ -1,4 +1,4 @@
-# agent-bridge recv v2.0.0 - chunked resumable receiver (push target).
+# agent-bridge recv v2.1.0 - chunked resumable receiver (push target).
 # Modes: Query (plan: validate dest allowlist, register per-chunk hashes,
 #               report valid existing chunks, mint confirm token)
 #        Finalize -ConfirmToken <token> (assemble+verify+cleanup)

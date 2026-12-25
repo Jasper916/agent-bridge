@@ -1,4 +1,4 @@
-# agent-bridge fileops v2.0.0 - guarded delete with two-step confirm gate.
+# agent-bridge fileops v2.1.0 - guarded delete with two-step confirm gate.
 # Modes: PlanDelete (returns plan + one-time confirmToken, deletes nothing)
 #        Delete -ConfirmToken <token> (executes only with a valid token)
 # Target must be inside config writeRoots. Directories are refused.

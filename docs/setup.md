@@ -66,6 +66,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\search.ps1 -SelfTest
 powershell -NoProfile -ExecutionPolicy Bypass -File .\recv.ps1 -Mode SelfTest
 powershell -NoProfile -ExecutionPolicy Bypass -File .\send.ps1 -Mode SelfTest
 powershell -NoProfile -ExecutionPolicy Bypass -File .\fileops.ps1 -Mode SelfTest
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uitree.ps1 -SelfTest
+powershell -NoProfile -ExecutionPolicy Bypass -File .\shot.ps1 -SelfTest
 ```
 
 每个都应输出一行 JSON 且 `"ok":true`。
@@ -102,7 +104,7 @@ python3 tools/agent-transfer.py pull 'C:\AgentBridge\workspace\out.zip' ./out.zi
 
 - [ ] Agent 设备只能连本地电脑 22 端口（试其他端口应不通）
 - [ ] 密码登录被拒绝，密钥登录正常
-- [ ] 五个工具自测全 `ok`
+- [ ] 七个工具自测全 `ok`（含 uitree 控件树只读、shot 截图落白名单内临时文件）
 - [ ] 白名单内搜索正常，白名单外路径返回 `not_allowlisted`
 - [ ] 无令牌删除被拒且文件仍在；计划→令牌删除成功
 - [ ] 600KB 文件 push/pull 哈希一致

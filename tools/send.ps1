@@ -1,4 +1,4 @@
-# agent-bridge send v2.0.0 - split a file into staging chunks for pull.
+# agent-bridge send v2.1.0 - split a file into staging chunks for pull.
 # Source must be inside config readRoots. Returns per-chunk SHA256 list so
 # the pulling side can verify each chunk and re-fetch only bad ones.
 # Modes: Split | Cleanup (staging only) | SelfTest

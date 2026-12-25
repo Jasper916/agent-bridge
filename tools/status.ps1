@@ -1,4 +1,4 @@
-# agent-bridge status v2.0.0 - structured system status as JSON (read-only)
+# agent-bridge status v2.1.0 - structured system status as JSON (read-only)
 param([switch]$SelfTest)
 . (Join-Path $PSScriptRoot 'common.ps1')
 $Version = $script:BridgeVersion
