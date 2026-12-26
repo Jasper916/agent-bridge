@@ -1,4 +1,4 @@
-# agent-bridge shot v2.1.2 - on-demand screenshot to a new temp PNG inside
+# agent-bridge shot v2.1.3 - on-demand screenshot to a new temp PNG inside
 # the allowlisted writeRoots, for visual acceptance only. Pull it back with
 # the chunked transfer, verify, then delete the temp file via fileops
 # (confirm gate). Never keep screenshots long-term by default.
@@ -28,51 +28,83 @@ param(
 . (Join-Path $PSScriptRoot 'common.ps1')
 $Version = $script:BridgeVersion
 $ErrorActionPreference = 'Stop'
-if ($SelfTest) { Out-SelfTest 'shot' }
-$cfg = Get-BridgeConfig
-if (-not $cfg) {
-  Write-Audit 'shot' 'capture' @{} 'error:config_missing'
-  Out-Error 'shot' 'config_missing' 'config.json missing/invalid next to tools (roots must be absolute paths)'; exit 1
-}
 $dispatched = $false
+function Fail-Shot([string]$code, [string]$message, [string]$auditResult,
+    [hashtable]$auditParams = @{}) {
+  # Early-exit path that still honours the dispatch contract: a
+  # dispatched inner run must write the result file, otherwise the
+  # outer process waits the full 60s and reports a misleading
+  # dispatch_timeout for what was really e.g. config_missing.
+  $json = Out-Json ([ordered]@{tool='shot'; version=$Version; ok=$false;
+    error=$code; message=$message})
+  $wrote = $false
+  if ($ResultPath -and (Test-StatePath $ResultPath)) {
+    Write-ResultJson $ResultPath $json; $wrote = $true
+  } else { $json }
+  # Dispatched runs are audited by the outer process with the result
+  # tag; audit here only when no result file carries the outcome.
+  if (-not $dispatched -or -not $wrote) {
+    Write-Audit 'shot' 'capture' $auditParams $auditResult
+  }
+  exit 1
+}
+trap {
+  $msg = $_.Exception.Message
+  $json = Out-Json ([ordered]@{tool='shot'; version=$Version; ok=$false;
+    error='internal_error'; message=$msg})
+  $wrote = $false
+  if ($ResultPath -and (Test-StatePath $ResultPath)) {
+    try { Write-ResultJson $ResultPath $json; $wrote = $true } catch { }
+  }
+  if (-not $wrote) { $json }
+  if (-not $dispatched -or -not $wrote) {
+    Write-Audit 'shot' 'capture' @{} 'error:internal_error'
+  }
+  exit 1
+}
+if ($SelfTest) { Out-SelfTest 'shot' }
 if ($ArgsFile) {
   $a = Read-DispatchArgs $ArgsFile
   if (-not $a) {
-    Write-Audit 'shot' 'capture' @{} 'denied:bad_args_path'
-    Out-Error 'shot' 'bad_args_path' 'args file must be a readable JSON file inside .state'; exit 1
+    Fail-Shot 'bad_args_path' 'args file must be a readable JSON file inside .state' 'denied:bad_args_path'
   }
   $dispatched = $true
-  if ($a.PSObject.Properties.Name -contains 'ProcessName') { $ProcessName = [string]$a.ProcessName }
-  if ($a.PSObject.Properties.Name -contains 'WindowTitle') { $WindowTitle = [string]$a.WindowTitle }
-  if ($a.PSObject.Properties.Name -contains 'FullScreen') { $FullScreen = [bool]$a.FullScreen }
-  if ($a.PSObject.Properties.Name -contains 'OutPath') { $OutPath = [string]$a.OutPath }
-  if ($a.PSObject.Properties.Name -contains 'ResultPath') { $ResultPath = [string]$a.ResultPath }
+  try {
+    if ($a.PSObject.Properties.Name -contains 'ResultPath') { $ResultPath = [string]$a.ResultPath }
+    if ($a.PSObject.Properties.Name -contains 'ProcessName') { $ProcessName = [string]$a.ProcessName }
+    if ($a.PSObject.Properties.Name -contains 'WindowTitle') { $WindowTitle = [string]$a.WindowTitle }
+    # Strict bool: [bool]"false" is $true in PowerShell; a tampered or
+    # hand-written args file must not turn a window shot into full screen.
+    if ($a.PSObject.Properties.Name -contains 'FullScreen') {
+      $FullScreen = ($a.FullScreen -is [bool]) -and $a.FullScreen
+    }
+    if ($a.PSObject.Properties.Name -contains 'OutPath') { $OutPath = [string]$a.OutPath }
+  } catch { Fail-Shot 'bad_args' "dispatch args invalid: $($_.Exception.Message)" 'denied:bad_args' }
 }
 if ($ResultPath -and -not (Test-StatePath $ResultPath)) {
-  Write-Audit 'shot' 'capture' @{} 'denied:bad_result_path'
-  Out-Error 'shot' 'bad_result_path' 'result path must be inside .state'; exit 1
+  Fail-Shot 'bad_result_path' 'result path must be inside .state' 'denied:bad_result_path'
+}
+$cfg = Get-BridgeConfig
+if (-not $cfg) {
+  Fail-Shot 'config_missing' 'config.json missing/invalid next to tools (roots must be absolute paths)' 'error:config_missing'
 }
 if (-not $OutPath) {
   $roots = @($cfg.writeRoots)
   if ($roots.Count -eq 0 -or -not $roots[0]) {
-    Write-Audit 'shot' 'capture' @{} 'error:no_write_root'
-    Out-Error 'shot' 'no_write_root' 'config writeRoots is empty; cannot place default screenshot'; exit 1
+    Fail-Shot 'no_write_root' 'config writeRoots is empty; cannot place default screenshot' 'error:no_write_root'
   }
   $tmpDir = Join-Path ([string]$roots[0]) '.agent-bridge-tmp'
-  $OutPath = Join-Path $tmpDir ("shot-" + [guid]::NewGuid().ToString('N').Substring(0,8) + '.png')
+  $OutPath = Join-Path $tmpDir ("shot-" + [guid]::NewGuid().ToString('N') + '.png')
 }
 if (-not (Test-PathAllowed $OutPath $cfg.writeRoots)) {
-  Write-Audit 'shot' 'capture' @{path=$OutPath} 'denied:not_allowlisted'
-  Out-Error 'shot' 'not_allowlisted' "path is outside writeRoots: $OutPath"; exit 1
+  Fail-Shot 'not_allowlisted' "path is outside writeRoots: $OutPath" 'denied:not_allowlisted' @{path=$OutPath}
 }
 $OutPath = ConvertTo-NormalPath $OutPath
 if ($OutPath -notmatch '\.png\z') {
-  Write-Audit 'shot' 'capture' @{path=$OutPath} 'denied:bad_extension'
-  Out-Error 'shot' 'bad_extension' "OutPath must end in .png (content is always PNG): $OutPath"; exit 1
+  Fail-Shot 'bad_extension' "OutPath must end in .png (content is always PNG): $OutPath" 'denied:bad_extension' @{path=$OutPath}
 }
 if (Test-Path -LiteralPath $OutPath) {
-  Write-Audit 'shot' 'capture' @{path=$OutPath} 'denied:already_exists'
-  Out-Error 'shot' 'already_exists' "refusing to overwrite existing file: $OutPath (delete via fileops first or choose a new path)"; exit 1
+  Fail-Shot 'already_exists' "refusing to overwrite existing file: $OutPath (delete via fileops first or choose a new path)" 'denied:already_exists' @{path=$OutPath}
 }
 
 function Invoke-Shot {
@@ -138,13 +170,18 @@ public static class BridgeWin32 {
     $gfx.CopyFromScreen($rect.Location, [System.Drawing.Point]::Empty, $rect.Size)
     $dir = Split-Path -Parent $OutPath
     if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-    # Re-check right before saving: never overwrite, even if the file
-    # appeared after the outer check (dispatch delay / race).
-    if (Test-Path -LiteralPath $OutPath) {
+    # CreateNew: never overwrite, even if the file appeared after the
+    # outer check (dispatch delay / race). A check-then-Save(path)
+    # would still clobber a file created between check and save.
+    try {
+      $fs = [IO.File]::Open($OutPath, [IO.FileMode]::CreateNew,
+        [IO.FileAccess]::Write, [IO.FileShare]::None)
+    } catch [IO.IOException] {
       return [ordered]@{tool='shot'; version=$Version; ok=$false;
         error='already_exists'; message="refusing to overwrite existing file: $OutPath"}
     }
-    $bmp.Save($OutPath, [System.Drawing.Imaging.ImageFormat]::Png)
+    try { $bmp.Save($fs, [System.Drawing.Imaging.ImageFormat]::Png) }
+    finally { $fs.Close() }
   } finally { $gfx.Dispose(); $bmp.Dispose() }
   $item = Get-Item -LiteralPath $OutPath
   $hash = (Get-FileHash -LiteralPath $OutPath -Algorithm SHA256).Hash.ToLower()
@@ -170,8 +207,8 @@ if ($Inner -or $session -ne 0) {
   }
   if ($result.ok) { exit 0 } else { exit 1 }
 }
-$jobId = [guid]::NewGuid().ToString('N').Substring(0,8)
-$resultFile = Join-Path (Get-BridgeStateDir) "shot-$jobId.json"
+$resultFile = Join-Path (Get-BridgeStateDir) ("shot-" + [guid]::NewGuid().ToString('N') + '.json')
+Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue
 $self = Join-Path $PSScriptRoot 'shot.ps1'
 $dispatchArgs = @{
   ProcessName = $ProcessName; WindowTitle = $WindowTitle

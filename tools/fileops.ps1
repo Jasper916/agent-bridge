@@ -1,4 +1,4 @@
-# agent-bridge fileops v2.1.2 - guarded delete with two-step confirm gate.
+# agent-bridge fileops v2.1.3 - guarded delete with two-step confirm gate.
 # Modes: PlanDelete (returns plan + one-time confirmToken, deletes nothing)
 #        Delete -ConfirmToken <token> (executes only with a valid token)
 # Target must be inside config writeRoots. Directories are refused.
@@ -10,6 +10,8 @@ param(
 . (Join-Path $PSScriptRoot 'common.ps1')
 $Version = $script:BridgeVersion
 $ErrorActionPreference = 'Stop'
+trap { Write-Audit 'fileops' $Mode @{} 'error:internal_error'
+  Out-Error 'fileops' 'internal_error' $_.Exception.Message; exit 1 }
 if ($Mode -eq 'SelfTest') { Out-SelfTest 'fileops' }
 $cfg = Get-BridgeConfig
 if (-not $cfg) {

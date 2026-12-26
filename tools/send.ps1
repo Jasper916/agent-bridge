@@ -1,4 +1,4 @@
-# agent-bridge send v2.1.2 - split a file into staging chunks for pull.
+# agent-bridge send v2.1.3 - split a file into staging chunks for pull.
 # Source must be inside config readRoots. Returns per-chunk SHA256 list so
 # the pulling side can verify each chunk and re-fetch only bad ones.
 # Modes: Split | Cleanup (staging only) | SelfTest
@@ -11,6 +11,8 @@ param(
 . (Join-Path $PSScriptRoot 'common.ps1')
 $Version = $script:BridgeVersion
 $ErrorActionPreference = 'Stop'
+trap { Write-Audit 'send' $Mode @{} 'error:internal_error'
+  Out-Error 'send' 'internal_error' $_.Exception.Message; exit 1 }
 if ($Mode -eq 'SelfTest') { Out-SelfTest 'send' }
 $cfg = Get-BridgeConfig
 if (-not $cfg) {
@@ -49,7 +51,13 @@ if ($item.PSIsContainer) {
   Out-Error 'send' 'is_directory' 'path is a directory, not a file'; exit 1
 }
 $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLower()
-$count = if ($item.Length -eq 0) { 0 } else { [int][math]::Ceiling($item.Length / $ChunkSize) }
+$count = if ($item.Length -eq 0) { 0 } else { [math]::Ceiling($item.Length / $ChunkSize) }
+if ($count -gt 999999) {
+  # chunk-%06d naming / recv existing-check cap; see recv.ps1.
+  Write-Audit 'send' 'Split' @{path=$Path; size=$item.Length} 'denied:too_many_chunks'
+  Out-Error 'send' 'too_many_chunks' 'file needs more than 999999 chunks at this ChunkSize; use a larger ChunkSize'; exit 1
+}
+$count = [int]$count
 $stage = Join-Path $stageRoot $hash
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 $chunkHashes = @()

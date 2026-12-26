@@ -1,4 +1,4 @@
-# agent-bridge uitree v2.1.2 - read a window's UI Automation control tree
+# agent-bridge uitree v2.1.3 - read a window's UI Automation control tree
 # as structured JSON (read-only). Replaces most screenshots for acceptance.
 # Sensitive read: returns control names/titles of arbitrary windows and is
 # NOT bounded by readRoots; there is no human-confirmation gate in the
@@ -24,29 +24,61 @@ param(
 . (Join-Path $PSScriptRoot 'common.ps1')
 $Version = $script:BridgeVersion
 $ErrorActionPreference = 'Stop'
-if ($SelfTest) { Out-SelfTest 'uitree' }
-$cfg = Get-BridgeConfig
-if (-not $cfg) {
-  Write-Audit 'uitree' 'query' @{} 'error:config_missing'
-  Out-Error 'uitree' 'config_missing' 'config.json missing/invalid next to tools (roots must be absolute paths)'; exit 1
-}
 $dispatched = $false
+function Fail-Uitree([string]$code, [string]$message, [string]$auditResult,
+    [hashtable]$auditParams = @{}) {
+  # Early-exit path that still honours the dispatch contract: a
+  # dispatched inner run must write the result file, otherwise the
+  # outer process waits the full 60s and reports a misleading
+  # dispatch_timeout for what was really e.g. config_missing.
+  $json = Out-Json ([ordered]@{tool='uitree'; version=$Version; ok=$false;
+    error=$code; message=$message})
+  $wrote = $false
+  if ($ResultPath -and (Test-StatePath $ResultPath)) {
+    Write-ResultJson $ResultPath $json; $wrote = $true
+  } else { $json }
+  # Dispatched runs are audited by the outer process with the result
+  # tag; audit here only when no result file carries the outcome.
+  if (-not $dispatched -or -not $wrote) {
+    Write-Audit 'uitree' 'query' $auditParams $auditResult
+  }
+  exit 1
+}
+trap {
+  $msg = $_.Exception.Message
+  $json = Out-Json ([ordered]@{tool='uitree'; version=$Version; ok=$false;
+    error='internal_error'; message=$msg})
+  $wrote = $false
+  if ($ResultPath -and (Test-StatePath $ResultPath)) {
+    try { Write-ResultJson $ResultPath $json; $wrote = $true } catch { }
+  }
+  if (-not $wrote) { $json }
+  if (-not $dispatched -or -not $wrote) {
+    Write-Audit 'uitree' 'query' @{} 'error:internal_error'
+  }
+  exit 1
+}
+if ($SelfTest) { Out-SelfTest 'uitree' }
 if ($ArgsFile) {
   $a = Read-DispatchArgs $ArgsFile
   if (-not $a) {
-    Write-Audit 'uitree' 'query' @{} 'denied:bad_args_path'
-    Out-Error 'uitree' 'bad_args_path' 'args file must be a readable JSON file inside .state'; exit 1
+    Fail-Uitree 'bad_args_path' 'args file must be a readable JSON file inside .state' 'denied:bad_args_path'
   }
   $dispatched = $true
-  if ($a.PSObject.Properties.Name -contains 'ProcessName') { $ProcessName = [string]$a.ProcessName }
-  if ($a.PSObject.Properties.Name -contains 'WindowTitle') { $WindowTitle = [string]$a.WindowTitle }
-  if ($a.PSObject.Properties.Name -contains 'MaxDepth') { $MaxDepth = [int]$a.MaxDepth }
-  if ($a.PSObject.Properties.Name -contains 'MaxNodes') { $MaxNodes = [int]$a.MaxNodes }
-  if ($a.PSObject.Properties.Name -contains 'ResultPath') { $ResultPath = [string]$a.ResultPath }
+  try {
+    if ($a.PSObject.Properties.Name -contains 'ResultPath') { $ResultPath = [string]$a.ResultPath }
+    if ($a.PSObject.Properties.Name -contains 'ProcessName') { $ProcessName = [string]$a.ProcessName }
+    if ($a.PSObject.Properties.Name -contains 'WindowTitle') { $WindowTitle = [string]$a.WindowTitle }
+    if ($a.PSObject.Properties.Name -contains 'MaxDepth') { $MaxDepth = [int]$a.MaxDepth }
+    if ($a.PSObject.Properties.Name -contains 'MaxNodes') { $MaxNodes = [int]$a.MaxNodes }
+  } catch { Fail-Uitree 'bad_args' "dispatch args invalid: $($_.Exception.Message)" 'denied:bad_args' }
 }
 if ($ResultPath -and -not (Test-StatePath $ResultPath)) {
-  Write-Audit 'uitree' 'query' @{} 'denied:bad_result_path'
-  Out-Error 'uitree' 'bad_result_path' 'result path must be inside .state'; exit 1
+  Fail-Uitree 'bad_result_path' 'result path must be inside .state' 'denied:bad_result_path'
+}
+$cfg = Get-BridgeConfig
+if (-not $cfg) {
+  Fail-Uitree 'config_missing' 'config.json missing/invalid next to tools (roots must be absolute paths)' 'error:config_missing'
 }
 if ($MaxDepth -lt 1) { $MaxDepth = 1 }; if ($MaxDepth -gt 12) { $MaxDepth = 12 }
 if ($MaxNodes -lt 1) { $MaxNodes = 1 }; if ($MaxNodes -gt 5000) { $MaxNodes = 5000 }
@@ -151,8 +183,8 @@ if ($Inner -or $session -ne 0) {
   if ($result.ok) { exit 0 } else { exit 1 }
 }
 # Session 0: dispatch into the interactive session and relay the result.
-$jobId = [guid]::NewGuid().ToString('N').Substring(0,8)
-$resultFile = Join-Path (Get-BridgeStateDir) "uitree-$jobId.json"
+$resultFile = Join-Path (Get-BridgeStateDir) ("uitree-" + [guid]::NewGuid().ToString('N') + '.json')
+Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue
 $self = Join-Path $PSScriptRoot 'uitree.ps1'
 $dispatchArgs = @{
   ProcessName = $ProcessName; WindowTitle = $WindowTitle

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agent-bridge transfer v2.1.2 - chunked resumable push/pull over SSH.
+"""agent-bridge transfer v2.1.3 - chunked resumable push/pull over SSH.
 
 Requires Python 3.8+ and OpenSSH ssh/scp on PATH. ssh runs with
 BatchMode (no password/host-key prompts: pre-trust the host key and use
@@ -38,9 +38,9 @@ Usage:
   agent-transfer.py push <local_file> <remote_dest_path> [--yes-overwrite]
   agent-transfer.py pull <remote_path> <local_dest>
 """
-import argparse, base64, hashlib, json, os, re, subprocess, sys, time
+import argparse, base64, hashlib, json, os, re, secrets, subprocess, sys, time
 
-VERSION = "2.1.2"
+VERSION = "2.1.3"
 CHUNK = 131072  # 128KB: larger chunks get cut by slow relay links (measured)
 STAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".staging")
 SHA_RE = re.compile(r"^[0-9a-f]{64}\Z")
@@ -120,6 +120,12 @@ class Bridge:
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"remote call timed out after {timeout}s "
                                f"(link down, or remote tool hung)")
+        err = p.stderr.decode("utf-8", "replace")
+        if "audit_failed" in err:
+            # The tool call may still succeed, but its audit record did
+            # not land; surface that instead of swallowing stderr.
+            print(f"warning: remote audit log write failed: {err.strip()[:300]}",
+                  file=sys.stderr, flush=True)
         out = p.stdout.decode("utf-8", "replace").strip()
         if not out:
             raise RuntimeError(f"empty remote reply rc={p.returncode}: "
@@ -160,6 +166,24 @@ class Bridge:
 
 def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def ensure_stage(stage):
+    # A pre-planted symlink at the staging dir (or its parent) would
+    # redirect chunk writes/scp targets outside staging. Refuse it;
+    # a real staging dir from an earlier interrupted run is fine.
+    if os.path.islink(STAGE) or os.path.islink(stage):
+        raise RuntimeError(f"staging path is a symlink, refusing: {stage}")
+    os.makedirs(stage, exist_ok=True)
+    if os.path.islink(stage):
+        raise RuntimeError(f"staging path is a symlink, refusing: {stage}")
+
+
+def unlink_if_symlink(path):
+    # open('wb') and scp both follow symlinks: a planted link at a
+    # chunk/hashes path would overwrite its target with chunk content.
+    if os.path.islink(path):
+        os.remove(path)
 
 
 def sha256_file(path):
@@ -204,9 +228,10 @@ def push(bridge, local, dest, max_chunks=None, yes_overwrite=False):
             f"(size={size}). Confirm with a human, then re-run with "
             f"--yes-overwrite.")
     stage = os.path.join(STAGE, "push-" + sha)
-    os.makedirs(stage, exist_ok=True)
+    ensure_stage(stage)
     if n:
         hashes_path = os.path.join(stage, "chunk-hashes.txt")
+        unlink_if_symlink(hashes_path)
         with open(hashes_path, "w", encoding="ascii", newline="\n") as f:
             f.write("\n".join(chunk_hashes) + "\n")
         bridge.scp_file(hashes_path, bridge.remote_scp_path(
@@ -225,7 +250,6 @@ def push(bridge, local, dest, max_chunks=None, yes_overwrite=False):
     if max_chunks is not None:
         missing = missing[:max_chunks]
         print(f"(simulated interrupt: sending only first {len(missing)} missing chunks)", flush=True)
-    os.makedirs(stage, exist_ok=True)
     sent_bytes = 0
     t0 = time.time()
     with open(local, "rb") as f:
@@ -233,6 +257,7 @@ def push(bridge, local, dest, max_chunks=None, yes_overwrite=False):
             f.seek(i * CHUNK)
             data = f.read(CHUNK)
             cpath = os.path.join(stage, f"chunk-{i:06d}")
+            unlink_if_symlink(cpath)
             with open(cpath, "wb") as cf:
                 cf.write(data)
             bridge.scp_file(cpath, bridge.remote_scp_path(
@@ -291,12 +316,14 @@ def pull(bridge, remote, dest, max_chunks=None):
         raise RuntimeError(f"remote chunks={n} inconsistent with size={size}")
     if len(chunk_hashes) != n or not all(SHA_RE.match(h or "") for h in chunk_hashes):
         raise RuntimeError("remote chunkHashes missing or malformed")
+    if n > 999999:
+        raise RuntimeError(f"remote chunks={n} exceeds the 999999 chunk cap")
     stage = os.path.join(STAGE, "pull-" + sha)
-    os.makedirs(stage, exist_ok=True)
+    ensure_stage(stage)
 
     def valid_local(i):
         cpath = os.path.join(stage, f"chunk-{i:06d}")
-        if not os.path.exists(cpath):
+        if os.path.islink(cpath) or not os.path.exists(cpath):
             return False
         return sha256_file(cpath) == chunk_hashes[i]
 
@@ -310,6 +337,7 @@ def pull(bridge, remote, dest, max_chunks=None):
     for i in missing:
         cpath = os.path.join(stage, f"chunk-{i:06d}")
         for attempt in range(1, 4):
+            unlink_if_symlink(cpath)
             bridge.scp_file(bridge.remote_scp_path(
                 f"{bridge.remote_dir}\\.staging\\{sha}\\chunk-{i:06d}"), cpath)
             if valid_local(i):
@@ -331,9 +359,24 @@ def pull(bridge, remote, dest, max_chunks=None):
         # failure before the replace.
         dest_abs = os.path.abspath(dest)
         os.makedirs(os.path.dirname(dest_abs), exist_ok=True)
-        tmp_dest = dest_abs + f".bridge-tmp-{os.getpid()}"
+        # Random name + O_EXCL: a predictable tmp name lets a planted
+        # symlink redirect the assembly write onto an arbitrary local
+        # file (open('wb') follows links). O_EXCL refuses any existing
+        # path, symlink or not.
+        tmp_dest = None
+        fd = None
+        for _ in range(10):
+            candidate = dest_abs + ".bridge-tmp-" + secrets.token_hex(8)
+            try:
+                fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                tmp_dest = candidate
+                break
+            except FileExistsError:
+                continue
+        if fd is None:
+            raise RuntimeError("could not create a unique temp file next to destination")
         try:
-            with open(tmp_dest, "wb") as out:
+            with os.fdopen(fd, "wb") as out:
                 for i in range(n):
                     with open(os.path.join(stage, f"chunk-{i:06d}"), "rb") as f:
                         out.write(f.read())

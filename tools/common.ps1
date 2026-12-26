@@ -1,4 +1,4 @@
-# agent-bridge common v2.1.2 - config, allowlist, confirm tokens, audit log.
+# agent-bridge common v2.1.3 - config, allowlist, confirm tokens, audit log.
 # Requires Windows PowerShell 5.1 (powershell.exe); pwsh 7 is not tested
 # (UI Automation / scheduled-task cmdlets differ).
 # Dot-sourced by every tool. No personal paths here: all roots come from
@@ -8,7 +8,7 @@
 # NOT a security boundary. Whoever holds the SSH key can run arbitrary
 # commands as that Windows user and bypass every check below. See README
 # "security model" for the threat model and the ForceCommand roadmap item.
-$script:BridgeVersion = '2.1.2'
+$script:BridgeVersion = '2.1.3'
 $script:LastAuditOk = $true
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 
@@ -197,16 +197,25 @@ function Read-TokenStore {
 function Save-TokenStore($items) {
   $path = Get-TokenStorePath
   # -InputObject keeps a 0/1-element store a JSON array (pipeline input
-  # would unroll a single token to a bare object).
-  Write-Utf8NoBom $path (ConvertTo-Json -InputObject @($items) -Compress -Depth 4)
+  # would unroll a single token to a bare object). Atomic publish: a
+  # crash mid-write must not corrupt the store and burn every live token.
+  Write-AtomicText $path (ConvertTo-Json -InputObject @($items) -Compress -Depth 4)
+}
+
+function Test-TokenLive($item, [datetime]$now) {
+  # One malformed entry (hand-edited / torn store) must not throw and
+  # take down minting and consuming for every other token.
+  try { return ([datetime]$item.expires -gt $now) } catch { return $false }
 }
 
 function Enter-TokenLock {
   # Exclusive lock file around token-store read-modify-write, so parallel
   # tool calls cannot lose each other's tokens or both consume one token.
-  # Returns the lock stream (caller must Dispose), or $null after ~5s -
-  # callers then proceed unlocked (best effort, same as before) rather
-  # than failing the operation. Tokens are plaintext in .state: anyone
+  # Returns the lock stream (caller must Dispose), or $null after ~5s.
+  # Callers fail closed on $null (mint throws, consume returns $false):
+  # proceeding unlocked could let two parallel consumes both succeed,
+  # which is exactly the replay this lock exists to prevent.
+  # Tokens are plaintext in .state: anyone
   # who can read .state can replay a live token, which is one more
   # reason this layer is discipline, not a boundary.
   $lockPath = Join-Path (Get-BridgeStateDir) 'confirm-tokens.lock'
@@ -234,8 +243,9 @@ function New-ConfirmToken([string]$action, [string]$target, [string]$digest = ''
   $token = ([BitConverter]::ToString($bytes) -replace '-', '').ToLower()
   $now = Get-Date
   $lock = Enter-TokenLock
+  if (-not $lock) { throw 'confirm token store busy (lock timeout); retry' }
   try {
-    $items = @(Read-TokenStore | Where-Object { [datetime]$_.expires -gt $now })
+    $items = @(Read-TokenStore | Where-Object { Test-TokenLive $_ $now })
     $items += [pscustomobject]@{
       token = $token; action = $action
       target = (ConvertTo-NormalPath $target)
@@ -254,6 +264,7 @@ function Test-ConfirmToken([string]$token, [string]$action, [string]$target,
   if ([string]::IsNullOrWhiteSpace($token)) { return $false }
   $now = Get-Date
   $lock = Enter-TokenLock
+  if (-not $lock) { return $false }
   try {
     $items = @(Read-TokenStore)
     $hit = $null
@@ -261,7 +272,7 @@ function Test-ConfirmToken([string]$token, [string]$action, [string]$target,
       if ($it.token -eq $token -and $it.action -eq $action -and
           ([string]$it.target).Equals((ConvertTo-NormalPath $target), [StringComparison]::OrdinalIgnoreCase) -and
           [string]$it.digest -eq $digest -and
-          [datetime]$it.expires -gt $now) { $hit = $it; break }
+          (Test-TokenLive $it $now)) { $hit = $it; break }
     }
     if (-not $hit) { return $false }
     Save-TokenStore @($items | Where-Object { $_.token -ne $token })
@@ -287,21 +298,24 @@ function Invoke-InteractiveDispatch([string]$scriptPath, [hashtable]$dispatchArg
   # ports). The inner run must write $resultFile when done.
   #
   # Injection safety: no caller data is spliced into a command line.
-  # Arguments go into a JSON file under .state; the task command is
-  # powershell.exe -EncodedCommand <base64>, whose alphabet contains no
-  # spaces, quotes, &, % or $, so cmd.exe cannot split or expand it and
-  # tools paths containing those characters do not break dispatch.
-  # (The task action still goes through cmd.exe because some endpoint
-  # policies block scheduled tasks that point straight at powershell.exe.)
+  # Arguments go into a JSON file under .state; the task action is
+  # powershell.exe -File "<script>" -Inner -ArgsFile "<args file>", where
+  # both paths are tool-controlled (never caller-supplied) and quoted.
+  # Windows filenames cannot contain a double quote, so quoting cannot be
+  # broken out of; &, %, $ and spaces inside the quoted paths are inert
+  # because no cmd.exe is involved.
+  # History: this used cmd.exe + -EncodedCommand. On the author's machine
+  # that combination silently exited 1 in the interactive session (no
+  # stderr, no result file) while the same encoded command ran fine over
+  # SSH - endpoint policy/AV treating encoded commands from scheduled
+  # tasks as suspicious. Direct -File dispatch verified working there.
   $taskName = 'agent-bridge-' + [guid]::NewGuid().ToString('N').Substring(0,8)
   $argsFile = Join-Path (Get-BridgeStateDir) ("dispatch-" + [guid]::NewGuid().ToString('N') + '.json')
   try {
     Write-Utf8NoBom $argsFile ($dispatchArgs | ConvertTo-Json -Compress -Depth 4)
-    $inner = '& ' + (ConvertTo-PsSingleQuoted $scriptPath) +
-      ' -Inner -ArgsFile ' + (ConvertTo-PsSingleQuoted $argsFile)
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
-    $commandLine = "powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
-    $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c $commandLine"
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument (
+      '-NoProfile -ExecutionPolicy Bypass -File "' + $scriptPath +
+      '" -Inner -ArgsFile "' + $argsFile + '"')
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME `
       -LogonType Interactive -RunLevel Limited
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddYears(1)
@@ -330,13 +344,20 @@ function Invoke-InteractiveDispatch([string]$scriptPath, [hashtable]$dispatchArg
   }
 }
 
+function Write-AtomicText([string]$path, [string]$text) {
+  # Write a temp sibling, then rename over the target, so a concurrent
+  # reader (or a crash) never observes a half-written file.
+  $tmp = $path + '.tmp-' + [guid]::NewGuid().ToString('N')
+  try {
+    Write-Utf8NoBom $tmp $text
+    Move-Item -LiteralPath $tmp -Destination $path -Force
+  } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+}
+
 function Write-ResultJson([string]$resultPath, [string]$json) {
-  # Atomic result publish: write a temp sibling, then rename over the
-  # result path, so the dispatching outer process can never observe a
-  # half-written file (it polls for existence).
-  $tmp = $resultPath + '.tmp-' + [guid]::NewGuid().ToString('N').Substring(0,8)
-  Write-Utf8NoBom $tmp $json
-  Move-Item -LiteralPath $tmp -Destination $resultPath -Force
+  # Atomic result publish (see Write-AtomicText): the dispatching outer
+  # process polls for existence, so the file must appear complete.
+  Write-AtomicText $resultPath $json
 }
 
 function Out-Json($obj, [int]$depth = 5) { $obj | ConvertTo-Json -Compress -Depth $depth }

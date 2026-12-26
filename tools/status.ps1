@@ -1,9 +1,11 @@
-# agent-bridge status v2.1.2 - structured system status as JSON (read-only).
+# agent-bridge status v2.1.3 - structured system status as JSON (read-only).
 # Sensitive read: exposes hostname and listening ports; see README.
 param([switch]$SelfTest)
 . (Join-Path $PSScriptRoot 'common.ps1')
 $Version = $script:BridgeVersion
 $ErrorActionPreference = 'Stop'
+trap { Write-Audit 'status' 'query' @{} 'error:internal_error'
+  Out-Error 'status' 'internal_error' $_.Exception.Message; exit 1 }
 if ($SelfTest) { Out-SelfTest 'status' }
 $cfg = Get-BridgeConfig
 if (-not $cfg) {

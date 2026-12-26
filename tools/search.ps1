@@ -1,4 +1,4 @@
-# agent-bridge search v2.1.2 - file search inside allowlisted read roots (read-only)
+# agent-bridge search v2.1.3 - file search inside allowlisted read roots (read-only)
 # Root must be inside config readRoots, otherwise structured refusal.
 param(
   [string]$Root = '',
@@ -10,6 +10,8 @@ param(
 . (Join-Path $PSScriptRoot 'common.ps1')
 $Version = $script:BridgeVersion
 $ErrorActionPreference = 'Stop'
+trap { Write-Audit 'search' 'query' @{} 'error:internal_error'
+  Out-Error 'search' 'internal_error' $_.Exception.Message; exit 1 }
 if ($SelfTest) { Out-SelfTest 'search' }
 $cfg = Get-BridgeConfig
 if (-not $cfg) {

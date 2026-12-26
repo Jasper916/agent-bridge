@@ -1,4 +1,4 @@
-# agent-bridge recv v2.1.2 - chunked resumable receiver (push target).
+# agent-bridge recv v2.1.3 - chunked resumable receiver (push target).
 # Modes: Query (plan: validate dest allowlist, register per-chunk hashes,
 #               report valid existing chunks, mint confirm token)
 #        Finalize -ConfirmToken <token> (assemble+verify+cleanup)
@@ -19,6 +19,8 @@ param(
 . (Join-Path $PSScriptRoot 'common.ps1')
 $Version = $script:BridgeVersion
 $ErrorActionPreference = 'Stop'
+trap { Write-Audit 'recv' $Mode @{} 'error:internal_error'
+  Out-Error 'recv' 'internal_error' $_.Exception.Message; exit 1 }
 if ($Mode -eq 'SelfTest') { Out-SelfTest 'recv' }
 $cfg = Get-BridgeConfig
 if (-not $cfg) {
@@ -40,8 +42,12 @@ function Get-ChunkCount([long]$size,[int]$cs) { if ($size -eq 0) { 0 } else { [i
 function Test-TransferParams([long]$size,[int]$cs,[string]$sha) {
   # Shared Query/Finalize(meta) validation. ChunkSize is capped so a
   # bogus meta cannot make Finalize allocate unbounded buffers.
+  # Chunk count cap: chunk names are chunk-%06d and Get-Existing only
+  # recognises 6 digits, so >999999 chunks could never finalize; refuse
+  # up front instead of after a multi-GB transfer. The cap also keeps
+  # Get-ChunkCount's [int] cast from overflowing on a huge Size.
   return ($size -ge 0 -and $cs -ge 1024 -and $cs -le 16777216 -and
-          $sha -match '^[0-9a-f]{64}\z')
+          $sha -match '^[0-9a-f]{64}\z' -and $size -le ([long]999999 * $cs))
 }
 function Get-Existing($meta) {
   if (-not (Test-Path $stage)) { return @() }
@@ -71,7 +77,7 @@ if ($Mode -eq 'Query') {
   }
   if (-not (Test-TransferParams $Size $ChunkSize $Sha256) -or $Id -ne $Sha256) {
     Write-Audit 'recv' 'Query' @{dest=$Dest; size=$Size} 'denied:bad_params'
-    Out-Error 'recv' 'bad_params' 'need Size>=0, 1024<=ChunkSize<=16777216, Sha256 hex64, Id == Sha256'; exit 1
+    Out-Error 'recv' 'bad_params' 'need Size>=0, 1024<=ChunkSize<=16777216, at most 999999 chunks, Sha256 hex64, Id == Sha256'; exit 1
   }
   $destItem = Get-Item -LiteralPath $Dest -ErrorAction SilentlyContinue
   if ($destItem -and $destItem.PSIsContainer) {
@@ -134,7 +140,9 @@ if ($Mode -eq 'Finalize') {
     Write-Audit 'recv' 'Finalize' @{dest=$meta.dest} 'denied:not_allowlisted'
     Out-Error 'recv' 'not_allowlisted' "dest is outside writeRoots: $($meta.dest)"; exit 1
   }
-  if (-not (Test-TransferParams ([long]$meta.size) ([int]$meta.chunkSize) ([string]$meta.sha256)) -or
+  $metaSize = -1L; $metaCs = 0
+  try { $metaSize = [long]$meta.size; $metaCs = [int]$meta.chunkSize } catch { }
+  if (-not (Test-TransferParams $metaSize $metaCs ([string]$meta.sha256)) -or
       $Id -ne [string]$meta.sha256) {
     Write-Audit 'recv' 'Finalize' @{dest=$meta.dest} 'denied:bad_plan'
     Out-Error 'recv' 'bad_plan' 'staging meta.json failed validation; re-run Query'; exit 1

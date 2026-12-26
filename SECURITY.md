@@ -5,7 +5,8 @@
 agent-bridge's tool layer is **orchestration discipline / mistake-proofing,
 not a security boundary**. Whoever holds the SSH key equals that Windows
 user and can bypass the allowlists, confirm gates, and audit log entirely
-(see README "安全模型 / security model"). Reports of the form "a key holder
+(see [README "安全模型 / security model"](README.md#安全模型威胁模型先说清)).
+Reports of the form "a key holder
 can run arbitrary commands" describe the documented design, not a
 vulnerability. The roadmap item that would change this is an sshd
 `ForceCommand` fixed dispatcher.
