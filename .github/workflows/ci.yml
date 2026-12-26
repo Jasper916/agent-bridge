@@ -9,6 +9,9 @@ permissions:
 
 jobs:
   windows-powershell:
+    # The tools target Windows PowerShell 5.1 (powershell.exe), which is
+    # what windows-latest ships as `powershell`. Parse every script with
+    # the real parser and run the config-independent SelfTests.
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -52,9 +55,15 @@ jobs:
           python3 -c "import json; json.load(open('tools/config.example.json'))"
       - name: Version consistency
         run: |
-          grep -q "BridgeVersion = '2.1.2'" tools/common.ps1
-          grep -q 'VERSION = "2.1.2"' tools/agent-transfer.py
-          ! grep -rn 'v2\.1\.1\|0\.3\.1' tools/ --include='*.ps1' --include='*.py' | grep -v CHANGELOG
+          grep -q "BridgeVersion = '2.1.3'" tools/common.ps1
+          grep -q 'VERSION = "2.1.3"' tools/agent-transfer.py
+          # Every tool header carries the version too; a bump that
+          # misses one file must fail here, not ship mixed.
+          for f in tools/*.ps1; do grep -q 'v2\.1\.3' "$f" || { echo "version header missing/stale: $f"; exit 1; }; done
+          grep -q 'agent-bridge transfer v2\.1\.3' tools/agent-transfer.py
+          grep -q 'v0\.3\.3' README.md
+          grep -q '^## v0\.3\.3 / 工具层 2\.1\.3' CHANGELOG.md
+          ! grep -rn 'v2\.1\.2\|0\.3\.2' tools/ --include='*.ps1' --include='*.py' | grep -v CHANGELOG
       - name: Leak scan (personal paths / keys / tokens)
         run: |
           ! grep -rnE 'C:\\\\Users\\\\|/home/[a-z]|BEGIN [A-Z ]*PRIVATE KEY|100\.[0-9]+\.[0-9]+\.[0-9]+' \
