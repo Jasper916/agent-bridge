@@ -1,4 +1,4 @@
-# agent-bridge search v2.1.3 - file search inside allowlisted read roots (read-only)
+# agent-bridge search v2.2.0 - file search inside allowlisted read roots (read-only)
 # Root must be inside config readRoots, otherwise structured refusal.
 param(
   [string]$Root = '',

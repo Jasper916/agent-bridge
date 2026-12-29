@@ -13,6 +13,20 @@ committed.
 - `status.ps1` / `search.ps1` — read-only queries (search is allowlist-bound)
 - `recv.ps1` / `send.ps1` — chunked resumable transfer endpoints
 - `fileops.ps1` — guarded delete (PlanDelete → Delete with token)
+- `grant.ps1` — quota grants (PlanGrant → IssueGrant/Revoke/List);
+  config `grantMode`: off (default) | required (write/delete need a
+  valid grant: allowlist-subset scope + expiry + max uses, hashed
+  ledger, atomic count). Mistake-proofing/quota discipline only
+- `approval.ps1` — out-of-band approval popup inner tool (dispatched;
+  `TestPopup` = one labelled test popup: dispatched auto-closing from
+  Session 0, shown directly when run manually on the desktop;
+  `TestPopupDirect` forces the direct clickable test popup, verifying
+  the popup itself, not the dispatch channel). Config
+  `approvalMode`: off (default) | shadow (audit would-prompt) |
+  required (delete/overwrite need popup approval; timeout = refuse,
+  receipt carries `wechatNotify` for the orchestrator to alert via
+  WeChat - approval never happens in WeChat). Mistake-proofing only,
+  same Windows user as the execution channel, not a security boundary
 - `uitree.ps1` — UI Automation control tree of a window as JSON (read-only,
   depth/node capped); replaces most screenshots for acceptance.
   Sensitive read: arbitrary windows, not bounded by readRoots
@@ -23,8 +37,12 @@ committed.
   screen pixels, not bounded by readRoots
 - `agent-transfer.py` — agent-side push/pull driver (same version as the
   tool layer). Push refuses to overwrite without `--yes-overwrite`;
-  `--max-chunks N` is a test hook (transfer at most N chunks, skip
-  finalize, to simulate interruption)
+  `--grant-token` carries a grant when `grantMode=required`;
+  `--no-compress` / `--no-mux` disable gzip payload compression /
+  SSH connection reuse; batch scp is 16 chunks per group, one
+  attempt, then immediate per-chunk fallback (push re-queries
+  landed chunks first). `--max-chunks N` is a test hook (transfer
+  at most N chunks, skip finalize, to simulate interruption)
 
 `uitree`/`shot` note: SSH sessions run in Session 0 and cannot see the
 desktop, so from Session 0 they dispatch themselves into the interactive
@@ -36,7 +54,17 @@ JSON file under `.state/` and the task action is
 and quoted, so window titles / process names containing quotes, `&`,
 `%` or spaces cannot break out into a command line (caller data never
 enters the command line at all). The hidden `-ResultPath`/`-ArgsFile`
-parameters are confined to `.state/`. On dispatch timeout the inner run
+parameters are confined to tool-owned names directly inside
+`.state/` (`<tool>-<32hex>.json` / `dispatch-<32hex>.json`); ledger
+names (grants/confirm-tokens/approvals) are refused so an inner
+result write cannot clobber state. Staging (`.staging/` root, the
+`<id>` dir, chunk/meta/payload entries) must not contain
+symlinks/junctions: recv/send refuse with `staging_link`, and
+cleanup deletes links link-only without recursing through them.
+Invalid `grantMode`/`approvalMode`/`evidenceMode` config values
+fail safe (off/off/on) but are never silent: stderr
+`config_warning` plus `configWarnings` in recv/fileops/status
+receipts. On dispatch timeout the inner run
 may still finish late and leave a result file in `.state/` or a
 screenshot at the target path - check and clean up. Window capture
 copies screen pixels, so occluding windows appear in the image; the

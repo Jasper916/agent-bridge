@@ -1,4 +1,4 @@
-# agent-bridge recv v2.1.3 - chunked resumable receiver (push target).
+﻿# agent-bridge recv v2.2.0 - chunked resumable receiver (push target).
 # Modes: Query (plan: validate dest allowlist, register per-chunk hashes,
 #               report valid existing chunks, mint confirm token)
 #        Finalize -ConfirmToken <token> (assemble+verify+cleanup)
@@ -14,7 +14,11 @@ param(
   [string]$Sha256 = '',
   [string]$ChunkHashes = '',
   [string]$ChunkHashesFile = '',
-  [string]$ConfirmToken = ''
+  [ValidateSet('none','gzip')][string]$Encoding = 'none',
+  [long]$OrigSize = -1,
+  [string]$OrigSha256 = '',
+  [string]$ConfirmToken = '',
+  [string]$GrantToken = ''
 )
 . (Join-Path $PSScriptRoot 'common.ps1')
 $Version = $script:BridgeVersion
@@ -57,7 +61,8 @@ function Get-Existing($meta) {
   # "existing" would let a corrupted chunk through to Finalize; the
   # plan-only first Query reports existing=[] until hashes arrive.)
   if ($count -gt 0 -and $hashes.Count -ne $count) { return @() }
-  @(Get-ChildItem $stage -Filter 'chunk-*' -File -ErrorAction SilentlyContinue |
+  @(Get-ChildItem $stage -Filter 'chunk-*' -File -Force -ErrorAction SilentlyContinue |
+    Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
     Where-Object { $_.Name -match '^chunk-(\d{6})\z' } |
     Where-Object {
       $idx = [int]($_.Name -replace 'chunk-','')
@@ -75,29 +80,69 @@ if ($Mode -eq 'Query') {
     Write-Audit 'recv' 'Query' @{dest=$Dest; size=$Size} 'denied:not_allowlisted'
     Out-Error 'recv' 'not_allowlisted' "dest is outside writeRoots: $Dest"; exit 1
   }
-  if (-not (Test-TransferParams $Size $ChunkSize $Sha256) -or $Id -ne $Sha256) {
+  # Encoding contract: plain => Id == Sha256 (payload is the file).
+  # gzip => -Size/-Sha256 describe the compressed payload, Id ==
+  # -OrigSha256 and -OrigSize is the exact size Finalize must reproduce
+  # (bomb cap: decompression aborts past OrigSize, hash verifies after).
+  $encOk = if ($Encoding -eq 'gzip') {
+    ($Id -eq $OrigSha256 -and $OrigSize -ge 0 -and
+     $OrigSize -le ([long]999999 * $ChunkSize) -and $Size -le $OrigSize)
+  } else { ($Id -eq $Sha256) }
+  if (-not (Test-TransferParams $Size $ChunkSize $Sha256) -or -not $encOk) {
     Write-Audit 'recv' 'Query' @{dest=$Dest; size=$Size} 'denied:bad_params'
-    Out-Error 'recv' 'bad_params' 'need Size>=0, 1024<=ChunkSize<=16777216, at most 999999 chunks, Sha256 hex64, Id == Sha256'; exit 1
+    Out-Error 'recv' 'bad_params' 'need Size>=0, 1024<=ChunkSize<=16777216, at most 999999 chunks, Sha256 hex64, Id == Sha256 (plain) or Id == OrigSha256 with 0<=Size<=OrigSize (gzip)'; exit 1
   }
+  if ($Encoding -eq 'none') { $OrigSize = $Size; $OrigSha256 = $Sha256 }
   $destItem = Get-Item -LiteralPath $Dest -ErrorAction SilentlyContinue
   if ($destItem -and $destItem.PSIsContainer) {
     Write-Audit 'recv' 'Query' @{dest=$Dest} 'denied:is_directory'
     Out-Error 'recv' 'is_directory' "dest is an existing directory: $Dest"; exit 1
   }
+  # Staging link guard: .staging root, the <id> dir, and anything
+  # already inside it (chunk-*/meta.json/chunk-hashes*) must not be
+  # a reparse point - meta/hashes writes and the driver's chunk scp
+  # follow links and would land outside staging. Refuse before
+  # creating or writing anything; the operator removes the link.
+  if (-not (Test-StagingLinkFree $stageRoot $stage)) {
+    Write-Audit 'recv' 'Query' @{dest=$Dest} 'denied:staging_link'
+    Out-Error 'recv' 'staging_link' 'staging root/dir or a file inside it is a symlink/junction; refusing to write through it (remove the link and re-run)'; exit 1
+  }
   New-Item -ItemType Directory -Force -Path $stage | Out-Null
+  if (-not (Test-StagingLinkFree $stageRoot $stage)) {
+    Write-Audit 'recv' 'Query' @{dest=$Dest} 'denied:staging_link'
+    Out-Error 'recv' 'staging_link' 'staging became a symlink/junction during setup; refusing'; exit 1
+  }
   # Chunk hashes arrive either inline (-ChunkHashes, small files / manual
   # use) or as a staging file (-ChunkHashesFile chunk-hashes.txt, the
   # driver's path: inline hashes blow the Windows command-line limit at
   # ~24MB payload). The file name is fixed inside this Id's staging dir.
   $hashList = @()
   if ($ChunkHashesFile) {
-    if ($ChunkHashesFile -ne 'chunk-hashes.txt' -or
-        -not (Test-Path -LiteralPath (Join-Path $stage 'chunk-hashes.txt'))) {
-      Write-Audit 'recv' 'Query' @{dest=$Dest} 'denied:bad_hashes_file'
-      Out-Error 'recv' 'bad_hashes_file' 'chunk hashes file must be chunk-hashes.txt inside staging'; exit 1
+    # Two fixed names only (no caller-chosen path ever reaches the FS):
+    # 'chunk-hashes.txt' inside this Id's staging dir (two-Query flow),
+    # or 'chunk-hashes-<Id>-<Sha256>.txt' in the staging root (merged plan: the
+    # driver drops hashes before the single Query creates the stage dir;
+    # Query consumes it into the stage dir). A reparse point at either
+    # location is refused, so a planted link cannot redirect the read.
+    $hashesPath = $null
+    if ($ChunkHashesFile -eq 'chunk-hashes.txt') {
+      $hashesPath = Join-Path $stage 'chunk-hashes.txt'
+    } elseif ($ChunkHashesFile -match "^chunk-hashes-$Id-$Sha256-[0-9a-f]{16}\.txt\z") {
+      $hashesPath = Join-Path $stageRoot $ChunkHashesFile
     }
-    $hashList = @(Get-Content -LiteralPath (Join-Path $stage 'chunk-hashes.txt') |
+    $hashesItem = if ($hashesPath) {
+      Get-Item -LiteralPath $hashesPath -ErrorAction SilentlyContinue }
+    if (-not $hashesItem -or $hashesItem.PSIsContainer -or
+        ($hashesItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      Write-Audit 'recv' 'Query' @{dest=$Dest} 'denied:bad_hashes_file'
+      Out-Error 'recv' 'bad_hashes_file' 'chunk hashes file must be chunk-hashes.txt in staging or chunk-hashes-<id>-<payloadSha>.txt in staging root (regular file, no links)'; exit 1
+    }
+    $hashList = @(Get-Content -LiteralPath $hashesPath |
       Where-Object { $_ -match '\S' } | ForEach-Object { $_.Trim().ToLower() })
+    if ($ChunkHashesFile -ne 'chunk-hashes.txt') {
+      Move-Item -LiteralPath $hashesPath `
+        -Destination (Join-Path $stage 'chunk-hashes.txt') -Force
+    }
   } elseif ($ChunkHashes) {
     $hashList = @(($ChunkHashes -split ',') | ForEach-Object { $_.Trim().ToLower() })
   }
@@ -110,6 +155,7 @@ if ($Mode -eq 'Query') {
     Out-Error 'recv' 'bad_chunk_hashes' "chunk hash count/format mismatch (need $count hex64 hashes, or none for plan-only)"; exit 1
   }
   $meta = @{dest=$Dest; size=$Size; chunkSize=$ChunkSize; sha256=$Sha256;
+            encoding=$Encoding; origSize=$OrigSize; origSha256=$OrigSha256;
             chunkHashes=$hashList; version=$Version}
   Write-Utf8NoBom (Join-Path $stage 'meta.json') `
     ($meta | ConvertTo-Json -Compress -Depth 4)
@@ -118,15 +164,26 @@ if ($Mode -eq 'Query') {
   # Token binds the plan: size + content hash + overwrite flag. If the
   # destination appears/disappears after planning, Finalize refuses and
   # the caller must re-plan (re-surface to a human if now overwriting).
-  $token = New-ConfirmToken 'write' $Dest "$Size|$Sha256|$overwrite"
+  $token = New-ConfirmToken 'write' $Dest "$OrigSize|$OrigSha256|$overwrite"
+  $destSha = $null
+  if ($destItem -and -not $destItem.PSIsContainer -and $destItem.Length -eq $OrigSize) {
+    $destSha = (Get-FileHash -LiteralPath $Dest -Algorithm SHA256).Hash.ToLower()
+  }
   Write-Audit 'recv' 'Query' @{dest=$Dest; size=$Size; overwrite=$overwrite} "ok:existing=$($existing.Count)"
-  Out-Json ([ordered]@{tool='recv'; version=$Version; ok=$true; id=$Id;
+  Out-Json (Add-ConfigWarnings ([ordered]@{tool='recv'; version=$Version; ok=$true; id=$Id;
     chunks=$count; existing=$existing; hashesRegistered=($hashList.Count -eq $count);
-    overwrite=$overwrite; confirmToken=$token})
+    overwrite=$overwrite; destSha256=$destSha; confirmToken=$token}) $cfg)
   exit 0
 }
 
 if ($Mode -eq 'Finalize') {
+  # Same staging link guard as Query, before meta/chunks are read:
+  # a link planted after Query must not redirect assembly reads or
+  # the post-write recursive cleanup outside staging.
+  if (-not (Test-StagingLinkFree $stageRoot $stage)) {
+    Write-Audit 'recv' 'Finalize' @{id=$Id} 'denied:staging_link'
+    Out-Error 'recv' 'staging_link' 'staging root/dir or a file inside it is a symlink/junction; refusing to read or clean through it (remove the link and re-run Query)'; exit 1
+  }
   if (-not (Test-Path (Join-Path $stage 'meta.json'))) {
     Write-Audit 'recv' 'Finalize' @{id=$Id} 'error:no_plan'
     Out-Error 'recv' 'no_plan' 'no Query plan found for this id (already finalized?)'; exit 1
@@ -142,8 +199,18 @@ if ($Mode -eq 'Finalize') {
   }
   $metaSize = -1L; $metaCs = 0
   try { $metaSize = [long]$meta.size; $metaCs = [int]$meta.chunkSize } catch { }
+  $metaEnc = if ($meta.encoding) { [string]$meta.encoding } else { 'none' }
+  $metaOrigSize = $metaSize; $metaOrigSha = [string]$meta.sha256
+  if ($metaEnc -eq 'gzip') {
+    try { $metaOrigSize = [long]$meta.origSize } catch { $metaOrigSize = -1 }
+    $metaOrigSha = [string]$meta.origSha256
+  }
+  $metaEncOk = ($metaEnc -in @('none','gzip')) -and
+    ($Id -eq $metaOrigSha) -and ($metaOrigSha -match '^[0-9a-f]{64}\z') -and
+    ($metaOrigSize -ge 0) -and ($metaOrigSize -le ([long]999999 * $metaCs)) -and
+    ($metaSize -le $metaOrigSize)
   if (-not (Test-TransferParams $metaSize $metaCs ([string]$meta.sha256)) -or
-      $Id -ne [string]$meta.sha256) {
+      -not $metaEncOk) {
     Write-Audit 'recv' 'Finalize' @{dest=$meta.dest} 'denied:bad_plan'
     Out-Error 'recv' 'bad_plan' 'staging meta.json failed validation; re-run Query'; exit 1
   }
@@ -171,7 +238,11 @@ if ($Mode -eq 'Finalize') {
     $out = [IO.File]::Create($tmpDest)
     try {
       for ($i = 0; $i -lt $count; $i++) {
-        $bytes = [IO.File]::ReadAllBytes((Join-Path $stage ("chunk-{0:D6}" -f $i)))
+        $chunkPath = Join-Path $stage ("chunk-{0:D6}" -f $i)
+        if (Test-ReparsePoint $chunkPath) {
+          throw "staging chunk $i is a symlink/junction; refusing to read through it"
+        }
+        $bytes = [IO.File]::ReadAllBytes($chunkPath)
         $out.Write($bytes, 0, $bytes.Length)
       }
     } finally { $out.Close() }
@@ -181,11 +252,80 @@ if ($Mode -eq 'Finalize') {
       Out-Json ([ordered]@{tool='recv'; version=$Version; ok=$false; error='sha256_mismatch';
         expected=$meta.sha256; actual=$hash}); exit 1
     }
+    if ($metaEnc -eq 'gzip') {
+      # Decompress assembled payload with exact-size bomb cap, then
+      # verify the ORIGINAL hash; only then may dest be replaced.
+      $plainDest = $tmpDest + '.plain'
+      try {
+        $rawIn = [IO.File]::OpenRead($tmpDest)
+        $gz = New-Object IO.Compression.GZipStream($rawIn, [IO.Compression.CompressionMode]::Decompress)
+        $plainOut = [IO.File]::Create($plainDest)
+        $buf = New-Object byte[] 1048576; $written = 0L
+        try {
+          while (($r = $gz.Read($buf, 0, $buf.Length)) -gt 0) {
+            $written += $r
+            if ($written -gt $metaOrigSize) { throw 'decompressed output exceeds claimed original size (bomb cap)' }
+            $plainOut.Write($buf, 0, $r)
+          }
+        } finally { $plainOut.Close(); $gz.Close(); $rawIn.Close() }
+        if ($written -ne $metaOrigSize) { throw "decompressed size $written != claimed $metaOrigSize" }
+        $hash = (Get-FileHash -LiteralPath $plainDest -Algorithm SHA256).Hash.ToLower()
+        if ($hash -ne $metaOrigSha.ToLower()) {
+          Write-Audit 'recv' 'Finalize' @{dest=$meta.dest} 'error:sha256_mismatch'
+          Out-Json ([ordered]@{tool='recv'; version=$Version; ok=$false; error='sha256_mismatch';
+            expected=$metaOrigSha; actual=$hash}); exit 1
+        }
+        Move-Item -LiteralPath $plainDest -Destination $tmpDest -Force
+      } finally {
+        Remove-Item -LiteralPath $plainDest -Force -ErrorAction SilentlyContinue
+      }
+    }
     $overwriteNow = [bool](Get-Item -LiteralPath $meta.dest -ErrorAction SilentlyContinue)
-    if (-not (Test-ConfirmToken $ConfirmToken 'write' $meta.dest `
-        "$($meta.size)|$($meta.sha256)|$overwriteNow")) {
+    # Grant OUTER quota + confirmToken INNER confirmation (see
+    # fileops.ps1). Checked here, after assembly+hash verify, so a
+    # failed transfer never burns grant quota; consumed immediately
+    # before the dest replace.
+    $grantPeek = $null
+    if ($GrantToken -or $cfg.grantMode -eq 'required') {
+      $grantPeek = Test-GrantUse $GrantToken 'write' $meta.dest $false
+      if (-not $grantPeek.ok) {
+        Write-AuditDenied 'recv' 'Finalize' @{dest=$meta.dest} $grantPeek.code
+        Out-Error 'recv' $grantPeek.code 'grant missing/invalid/expired/exceeded or dest out of grant scope; issue a grant via grant.ps1 (do not auto-retry human-denied approvals)'; exit 1
+      }
+    }
+    # Out-of-band approval only for overwrite (new-file writes are not
+    # high-risk). Before token consumption; denial burns nothing.
+    $approval = @{ ok=$true; mode=[string]$cfg.approvalMode;
+                   decision='not_required'; wechatNotify=$false }
+    if ($overwriteNow) {
+      $approval = Invoke-OutOfBandApproval 'recv' 'overwrite' $meta.dest `
+        "$metaOrigSize|$metaOrigSha|$overwriteNow" `
+        "覆盖文件：$($meta.dest)，新内容 $metaOrigSize 字节" $cfg
+      if (-not $approval.ok) {
+        Out-Json ([ordered]@{tool='recv'; version=$Version; ok=$false;
+          error=$approval.code; wechatNotify=[bool]$approval.wechatNotify;
+          message='out-of-band approval not granted; do not auto-retry or re-prompt a human denial'})
+        exit 1
+      }
+      # TOCTOU re-verify overwrite state still matches approved plan.
+      $overwriteAfter = [bool](Get-Item -LiteralPath $meta.dest -ErrorAction SilentlyContinue)
+      if ($overwriteAfter -ne $overwriteNow) {
+        Write-Audit 'recv' 'Finalize' @{dest=$meta.dest} 'denied:plan_changed'
+        Out-Error 'recv' 'plan_changed' 'dest changed after approval; re-run Query'; exit 1
+      }
+    }
+    $needInner = (-not $grantPeek) -or $grantPeek.approvalMode -eq 'each' -or $grantPeek.uses -eq 0
+    if ($needInner -and -not (Test-ConfirmToken $ConfirmToken 'write' $meta.dest `
+        "$metaOrigSize|$metaOrigSha|$overwriteNow")) {
       Write-Audit 'recv' 'Finalize' @{dest=$meta.dest} 'denied:confirm_required'
       Out-Error 'recv' 'confirm_required' 'token missing/expired, or plan changed since Query (dest appeared/disappeared); re-run Query and re-confirm overwrite with a human if needed'; exit 1
+    }
+    if ($grantPeek) {
+      $grantUse = Test-GrantUse $GrantToken 'write' $meta.dest $true
+      if (-not $grantUse.ok) {
+        Write-AuditDenied 'recv' 'Finalize' @{dest=$meta.dest} $grantUse.code
+        Out-Error 'recv' $grantUse.code 'grant quota consumed by a parallel use or expired; re-run Query'; exit 1
+      }
     }
     Move-Item -LiteralPath $tmpDest -Destination $meta.dest -Force
   } catch {
@@ -194,9 +334,17 @@ if ($Mode -eq 'Finalize') {
   } finally {
     Remove-Item -LiteralPath $tmpDest -Force -ErrorAction SilentlyContinue
   }
-  Remove-Item -LiteralPath $stage -Recurse -Force
-  Write-Audit 'recv' 'Finalize' @{dest=$meta.dest; size=$meta.size} 'ok:written'
-  Out-Json ([ordered]@{tool='recv'; version=$Version; ok=$true; dest=$meta.dest;
-    size=$meta.size; sha256=$hash})
+  # Cleanup never recurses through a link: Remove-StagingTree
+  # deletes links link-only and re-checks before the recursive
+  # delete. The file is already landed and verified, so a cleanup
+  # refusal is reported in the receipt, not as a write failure.
+  $stagingCleaned = Remove-StagingTree $stage
+  $evidence = Get-GitEvidence $meta.dest $cfg
+  Write-Audit 'recv' 'Finalize' @{dest=$meta.dest; size=$meta.size;
+    evidence=$evidence.status; stagingCleaned=$stagingCleaned} 'ok:written'
+  Out-Json (Add-ConfigWarnings ([ordered]@{tool='recv'; version=$Version; ok=$true; dest=$meta.dest;
+    size=$metaOrigSize; sha256=$hash; encoding=$metaEnc; evidence=$evidence;
+    stagingCleaned=[bool]$stagingCleaned;
+    approval=@{mode=$approval.mode; decision=$approval.decision}}) $cfg)
   exit 0
 }

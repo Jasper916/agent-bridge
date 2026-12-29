@@ -9,5 +9,11 @@
     ],
     "writeRoots": [
         "C:\\AgentBridge\\workspace"
-    ]
+    ],
+    "grantMode": "off",
+    "evidenceMode": "on",
+    "evidenceTimeoutSec": 5,
+    "evidenceDiffMaxChars": 0,
+    "approvalMode": "off",
+    "approvalTimeoutSec": 60
 }

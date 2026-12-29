@@ -1,4 +1,4 @@
-# agent-bridge shot v2.1.3 - on-demand screenshot to a new temp PNG inside
+# agent-bridge shot v2.2.0 - on-demand screenshot to a new temp PNG inside
 # the allowlisted writeRoots, for visual acceptance only. Pull it back with
 # the chunked transfer, verify, then delete the temp file via fileops
 # (confirm gate). Never keep screenshots long-term by default.
@@ -38,7 +38,7 @@ function Fail-Shot([string]$code, [string]$message, [string]$auditResult,
   $json = Out-Json ([ordered]@{tool='shot'; version=$Version; ok=$false;
     error=$code; message=$message})
   $wrote = $false
-  if ($ResultPath -and (Test-StatePath $ResultPath)) {
+  if ($ResultPath -and (Test-ResultPath $ResultPath 'shot')) {
     Write-ResultJson $ResultPath $json; $wrote = $true
   } else { $json }
   # Dispatched runs are audited by the outer process with the result
@@ -53,7 +53,7 @@ trap {
   $json = Out-Json ([ordered]@{tool='shot'; version=$Version; ok=$false;
     error='internal_error'; message=$msg})
   $wrote = $false
-  if ($ResultPath -and (Test-StatePath $ResultPath)) {
+  if ($ResultPath -and (Test-ResultPath $ResultPath 'shot')) {
     try { Write-ResultJson $ResultPath $json; $wrote = $true } catch { }
   }
   if (-not $wrote) { $json }
@@ -81,8 +81,8 @@ if ($ArgsFile) {
     if ($a.PSObject.Properties.Name -contains 'OutPath') { $OutPath = [string]$a.OutPath }
   } catch { Fail-Shot 'bad_args' "dispatch args invalid: $($_.Exception.Message)" 'denied:bad_args' }
 }
-if ($ResultPath -and -not (Test-StatePath $ResultPath)) {
-  Fail-Shot 'bad_result_path' 'result path must be inside .state' 'denied:bad_result_path'
+if ($ResultPath -and -not (Test-ResultPath $ResultPath 'shot')) {
+  Fail-Shot 'bad_result_path' 'result path must be a tool-owned shot-<32hex>.json directly inside .state (ledger/state names are refused)' 'denied:bad_result_path'
 }
 $cfg = Get-BridgeConfig
 if (-not $cfg) {

@@ -54,11 +54,18 @@
   "auditLog": "logs\\audit.jsonl",
   "auditMaxBytes": 5242880,
   "auditRetentionDays": 30,
-  "confirmTokenTtlSec": 600
+  "confirmTokenTtlSec": 600,
+  "grantMode": "off",
+  "evidenceMode": "on",
+  "evidenceTimeoutSec": 5,
+  "evidenceDiffMaxChars": 0,
+  "approvalMode": "off",
+  "approvalTimeoutSec": 60
 }
 ```
 
 - `readRoots`：search/send 可读范围；`writeRoots`：传输落地、删除与 shot 截图的可写范围，建议写范围小于读范围。两个数组都必须非空、且每项是绝对路径（相对路径、空字符串、空数组会被配置校验拒绝，工具报 `config_missing`；连 status/uitree 也要求 config 有效）；**不要把盘根（如 `C:\`）或整个用户目录设为 writeRoot**，那等于把确认门与白名单的防手滑价值清零，也不要把工具目录本身加进 writeRoots（升级走 scp 直传，见第 8 节）；白名单目录里不要放指向外部的 junction/symlink（不解析，会落到白名单外）
+- 2.2.0 新增字段（都可省略，省略即默认值）：`grantMode`（`off` 默认 / `required` 时写/删必须带有效 grant 限额令牌，见第 5 节）、`approvalMode`（`off` 默认 / `shadow` 只记审计 would-prompt / `required` 删除与覆盖写须桌面弹窗批准，超时/派发失败默认拒绝）、`approvalTimeoutSec`（默认 60，钳制 5–300）、`evidenceMode`（`on` 默认：写/删回执附 Git 证据；`off` 关闭）、`evidenceTimeoutSec`（默认 5，钳制 1–30）、`evidenceDiffMaxChars`（默认 0=只给 diff 统计不给正文；大于 0 时附限长 diff 正文且密钥样行脱敏，钳制 0–20000）。**模式字段写错不会静默降级**：非法 `grantMode`/`approvalMode` 回退 `off`、非法 `evidenceMode` 回退 `on`（fail-safe 不砖写操作），但工具会在 stderr 打 `config_warning`、写/删与 status 回执带 `configWarnings` 字段，驱动也会把远端 `config_warning` 转告——看到警告说明你以为开启的保护其实没开，先改 config 再继续。grant/approval 建议先 `shadow`/影子验证再开 `required`，且两者都是防误操作/配额纪律、非安全边界（同 Windows 用户，见 README 安全模型）
 - 数值项会被钳制：`confirmTokenTtlSec` 钳到 30–86400 秒（默认 600）、`auditMaxBytes` 最小 65536（默认 5242880）、`auditRetentionDays` 钳到 1–3650（默认 30，只管轮转副本的保留，当前日志按大小轮转）。`auditLog` 相对路径按工具目录解析、也可写绝对路径；日志含路径/窗口标题，按敏感数据保管
 - 注意敏感读不在白名单内：uitree 读任意窗口控件名/AutomationId/标题、shot 截窗口/全屏像素、status 暴露主机名/磁盘/进程数/监听端口，都不受 `readRoots` 约束且无人工确认门（见 [README「安全模型」](../README.md#安全模型威胁模型先说清)敏感读一行）；search `-Text` 返回命中行内容，限 `readRoots` 内
 - `config.json`、`.staging/`、`.state/`、`logs/` 已在 `.gitignore` 中，**不要提交**真实配置与日志（把 `auditLog` 改到自定义路径时自行确认它也不进仓库）
@@ -72,9 +79,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\send.ps1 -Mode SelfTest
 powershell -NoProfile -ExecutionPolicy Bypass -File .\fileops.ps1 -Mode SelfTest
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uitree.ps1 -SelfTest
 powershell -NoProfile -ExecutionPolicy Bypass -File .\shot.ps1 -SelfTest
+powershell -NoProfile -ExecutionPolicy Bypass -File .\grant.ps1 -Mode SelfTest
+powershell -NoProfile -ExecutionPolicy Bypass -File .\approval.ps1 -Mode SelfTest
 ```
 
-每个都应输出一行 JSON 且 `"ok":true`、退出码为 0（`ok:false` 时退出码非零）。注意 SelfTest 只验脚本能加载与白名单/路径逻辑自检，**不验 config 是否正确、不验桌面派发、不验传输**；七个 ok 不等于部署完成，必须再过第 6 节验收清单。
+每个都应输出一行 JSON 且 `"ok":true`、退出码为 0（`ok:false` 时退出码非零）。注意 SelfTest 只验脚本能加载与白名单/路径逻辑自检，**不验 config 是否正确、不验桌面派发、不验传输**；九个工具（status/search/recv/send/fileops/uitree/shot/grant/approval）全 ok 不等于部署完成，必须再过第 6 节验收清单。
 
 ## 4. Agent 侧调用
 
@@ -104,6 +113,8 @@ python3 tools/agent-transfer.py pull 'C:\AgentBridge\workspace\out.zip' ./out.zi
 
 令牌绑定动作、目标与计划摘要（写=size+内容哈希+overwrite 标记，删=size+mtime）、默认 600 秒过期、单次使用不可重放；计划后目标文件被替换、或目标从无到有（overwrite 状态变化），旧令牌与新状态不匹配、必须重新 Plan 并重新向人确认。注意三点实现口径：重新 Plan 不撤销旧令牌（过期前摘要仍匹配就仍可用）；令牌明文存在工具目录 `.state/confirm-tokens.json`，能读该目录者可重放；令牌库文件锁等约 5 秒拿不到时失败关闭（铸造报错、校验拒绝，重试即可）。执行步在真正落地/删除前消费令牌：Finalize 组装验哈希后、Move 前消费，Delete 在删除前消费——若 Move/删除本身失败（如文件被占用），令牌已烧掉，须重新 Plan。目录删除被直接拒绝，只允许删单个文件。
 
+2.2.0 起确认门外可叠两层（默认都关，开启前先影子验证）：**grant 限额令牌**是外层配额（白名单子集范围+有效期默认 1 小时+最大次数+审批模式每次/首次，无免审；发放走 `grant.ps1 PlanGrant→IssueGrant` 两步门，账本只存哈希；`grantMode=required` 时 `recv Finalize`/`fileops Delete` 无有效 grant 直接拒绝，驱动用 `--grant-token` 或环境变量 `AGENT_BRIDGE_GRANT_TOKEN` 携带）；**带外审批**是落地前桌面弹窗（`approvalMode=required` 时删除与覆盖写须弹窗批准，拒绝为默认焦点、超时/派发失败默认拒绝、人拒绝同计划 120 秒冷却不重弹，回执带 `wechatNotify` 由编排层提醒，**不在微信里批准**；`shadow` 只记审计不弹窗）。两层都验、拒绝都不自动重试。诚实口径不变：发放/使用/弹窗与执行同通道同 Windows 用户，防误操作与配额纪律，非安全边界。
+
 **令牌证明的是调用程序见过计划，不证明人批准过。** 覆盖已有文件、删除文件这两类动作，上层必须先把计划（目标、大小、是否覆盖）给人确认，再执行第二步；`agent-transfer.py` 对覆盖已内置这道停顿（`--yes-overwrite`），删除走 fileops 时由上层负责向人确认。
 
 两步之外的例外（声明清楚，不假装全覆盖）：
@@ -115,12 +126,13 @@ python3 tools/agent-transfer.py pull 'C:\AgentBridge\workspace\out.zip' ./out.zi
 
 - [ ] Agent 设备只能连本地电脑 22 端口（试其他端口应不通；自建 DERP 时到 DERP 主机的 TCP 3443 是唯一额外放行，见第 7 节）
 - [ ] 密码登录被拒绝，密钥登录正常
-- [ ] 七个工具自测全 `ok`（只证明脚本能加载+逻辑自检，见第 3 节说明）；status 输出 `version` 与驱动版本一致（驱动版本不一致时会告警）
+- [ ] 九个工具自测全 `ok`（status/search/uitree/shot 用 `-SelfTest`，recv/send/fileops/grant/approval 用 `-Mode SelfTest`；只证明脚本能加载+逻辑自检，见第 3 节说明）；status 输出 `version` 与驱动版本一致（驱动版本不一致时会告警）、无 `configWarnings`
 - [ ] 白名单内搜索正常，白名单外路径返回 `not_allowlisted`
 - [ ] 用一次性测试文件分别验：无令牌删除被拒且文件仍在；计划→带令牌删除成功；计划后改动文件再带旧令牌删被拒（摘要不匹配）
 - [ ] uitree 经 SSH（Session 0 派发）能读到目标窗口控件树；shot 不带 `-OutPath` 能出图（落第一个 writeRoot 的 `.agent-bridge-tmp\`）；`-OutPath` 指向已有文件被拒且原文件未变；验收后截图经 fileops 删除、`.state/` 无残留结果文件
 - [ ] push 覆盖已有文件时驱动停下要求确认，加 `--yes-overwrite` 后才完成；pull 到已有本地文件前已人工确认可覆盖
 - [ ] 600KB 文件 push/pull 哈希一致；0 字节文件 push/pull 正常；两端 `.staging/` 无残留副本
+- [ ] 若开 grant/approval：先 `shadow`/影子验证拒绝路径（无 grant、过期、超范围、弹窗拒绝/超时都应结构化拒绝且不落地），再切 `required`；`approval.ps1 -Mode TestPopup` 验派发弹窗、`TestPopupDirect` 只验弹窗本体（交互桌面手动跑）
 - [ ] `logs\audit.jsonl` 有主要调用记录，含被拒记录（审计尽力而为，SelfTest 不记）
 - [ ] 本地电脑无新增常驻进程与监听端口（sshd/Tailscale 本身除外；工具与一次性计划任务执行完即退出/注销）
 
@@ -130,10 +142,10 @@ python3 tools/agent-transfer.py pull 'C:\AgentBridge\workspace\out.zip' ./out.zi
 
 ## 8. 升级与回滚
 
-云端驱动（`agent-transfer.py`）与电脑侧工具层（`tools/*.ps1`）同批升级，不要混版长期运行：从 ≤2.1.1 升上来时新驱动的非空 push 会被旧 recv 拒绝（不认识 `-ChunkHashesFile`）；2.1.2→2.1.3 传输参数面未变，但混版未做真机验收。升级步骤：
+云端驱动（`agent-transfer.py`）与电脑侧工具层（`tools/*.ps1`）同批升级，不要混版长期运行：从 ≤2.1.1 升上来时新驱动的非空 push 会被旧 recv 拒绝（不认识 `-ChunkHashesFile`）；2.1.2→2.1.3 传输参数面未变，但混版未做真机验收。**2.1.3→2.2.0 混版口径**：新驱动对旧工具层——压缩参数（`-Encoding/-OrigSize/-OrigSha256`、`send -Compress`）只在压缩时发送，旧端不识别会明确报错、驱动自动降级不压缩重试；合并计划的 staging 根哈希清单旧 recv 不认时自动回退两段 Query；`--grant-token` 只在提供时发送，旧 recv 不认识 `-GrantToken` 会报错（旧工具层没有 grant，别对旧端传 grant）。旧驱动对新工具层——不压缩协议逐字一致可通，但**若新端 config 开了 `grantMode=required`，旧驱动不带 grant 的写会被拒绝**（先升驱动或先关 required）；`approvalMode=required` 的弹窗对旧驱动的覆盖写同样生效；回执新增 `evidence`/`configWarnings`/`stagingCleaned` 字段旧驱动忽略。混版降级路径为逻辑审查结论、未做 2.1.3↔2.2.0 真机混版验收，不要依赖长期混用。升级步骤：
 
 1. 在本地电脑把整个工具目录备份一份（如复制为 `tools-backup-<旧版本>`，含 `config.json`）；确认没有正在进行的传输（`.staging/` 里有残留先处理或记下）
-2. 用 scp 把新版全部 `.ps1`（`common/status/search/recv/send/fileops/uitree/shot`）直传覆盖电脑侧工具目录同名文件。**不要**用 `agent-transfer.py push` 传工具文件：工具目录通常不在 `writeRoots` 内，会被 `not_allowlisted` 拒绝；也不要为升级把工具目录加进 `writeRoots`。scp 直传绕过工具层白名单是持钥者本就有的能力（见安全模型），所以这一步应由人确认后执行。不要覆盖 `config.json`，不要动 `.state/`、`.staging/`、`logs/`
+2. 用 scp 把新版全部 `.ps1`（`common/status/search/recv/send/fileops/uitree/shot/grant/approval`，共 10 个文件，漏传 grant/approval 会让 grantMode/approvalMode 开启时缺工具）直传覆盖电脑侧工具目录同名文件。**不要**用 `agent-transfer.py push` 传工具文件：工具目录通常不在 `writeRoots` 内，会被 `not_allowlisted` 拒绝；也不要为升级把工具目录加进 `writeRoots`。scp 直传绕过工具层白名单是持钥者本就有的能力（见安全模型），所以这一步应由人确认后执行。不要覆盖 `config.json`，不要动 `.state/`、`.staging/`、`logs/`
 3. Agent 侧换上同版本 `agent-transfer.py`
-4. 验收：七个 SelfTest 全 `ok`、status 的 `version` 为新版、600KB 文件 push/pull 哈希一致、uitree/shot 经 SSH 各跑一次（派发改动靠这步验，SelfTest 验不了）。可选：两端对 `.ps1` 算 SHA256 逐个比对，确认直传无误
+4. 验收：九个 SelfTest 全 `ok`、status 的 `version` 为新版且无 `configWarnings`、600KB 文件 push/pull 哈希一致、uitree/shot 经 SSH 各跑一次（派发改动靠这步验，SelfTest 验不了）；config 新增字段可后加（缺省即默认 off/on），但开 `grantMode/approvalMode=required` 前先按第 6 节影子验证。可选：两端对 `.ps1` 算 SHA256 逐个比对，确认直传无误
 5. 回滚：把备份目录的 `.ps1` scp 传回覆盖、Agent 侧驱动换回旧版，`config.json` 不动；回滚后同样跑第 4 步验收。注意回滚到 ≤2.1.1 时必须同时回滚驱动，否则非空 push 失败

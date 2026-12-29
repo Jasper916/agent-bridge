@@ -2,7 +2,7 @@
 
 **给云端 Agent（智能体，下文统一称 Agent）的本地电脑接入方案**：云端 Agent 经 Tailscale 私人网络 + SSH 密钥 + 一组固定工具，远程操作本地 Windows 电脑。工具层是**编排纪律与防误操作层，不是安全边界**：持钥者等同该 Windows 用户（见「安全模型」），这套东西防的是误操作与无记录，不是防持钥的恶意/被注入 Agent。
 
-版本 **v0.3.3**（工具层内部版本 2.1.3，见下方对应关系）。作者：Jasper（网络安全边界安全运营）。这套方案来自真实日常使用：云端 Agent 需要远程跑本地脚本、传文件、查状态；SSH 本身就是整台电脑的 shell，与其每次现拼命令、靠口头规矩约束，不如把常用动作收敛成一组固定工具：参数结构化、白名单（allowlist）与确认门防手滑、调用留审计。
+版本 **v0.4.0**（工具层内部版本 2.2.0，见下方对应关系）。作者：Jasper（网络安全边界安全运营）。这套方案来自真实日常使用：云端 Agent 需要远程跑本地脚本、传文件、查状态；SSH 本身就是整台电脑的 shell，与其每次现拼命令、靠口头规矩约束，不如把常用动作收敛成一组固定工具：参数结构化、白名单（allowlist）与确认门防手滑、调用留审计。
 
 > **EN summary**: agent-bridge lets a cloud-hosted AI agent operate a local Windows PC over Tailscale + SSH key + a fixed tool layer (structured JSON, directory allowlists, two-step confirm gates, audit log, chunked resumable transfer, UI-tree/screenshot acceptance). The tool layer is orchestration discipline / mistake-proofing, **not** a security boundary: whoever holds the SSH key equals that Windows user. Main docs are in Chinese; `tools/README.md` and code comments are in English.
 
@@ -28,7 +28,7 @@
 ```mermaid
 flowchart LR
     A["云端 Agent"] -->|"Tailscale 私人网络<br/>ACL 只开 TCP 22"| B["本地 Windows<br/>sshd 仅密钥登录"]
-    B --> C["工具层（本仓库，编排纪律）<br/>status / search / recv / send / fileops / uitree / shot<br/>JSON 进出 · 无常驻 · 无监听端口"]
+    B --> C["工具层（本仓库，编排纪律）<br/>status / search / recv / send / fileops / grant / approval / uitree / shot<br/>JSON 进出 · 无常驻 · 无监听端口"]
     C --> D["白名单目录<br/>读/写分开配置"]
     A -.->|"可选：自建 DERP 中继<br/>治链路绕远"| B
 ```
@@ -59,16 +59,19 @@ flowchart LR
 
 - `tools/status.ps1 [-SelfTest]` — 主机名/开机时长/CPU/内存/磁盘/进程数/TCP+UDP 监听端口/关键服务（sshd、Tailscale）状态，JSON
 - `tools/search.ps1 [-Root <目录，默认第一个 readRoot>] [-Pattern <通配，默认 *>] [-Text <内容>] [-Max <条数，默认200，钳制1–10000>] [-SelfTest]` — 白名单内文件搜索（含隐藏/系统文件；结果带 `truncated` 标记，`count` 是返回条数不是总数；`-Text` 纯子串匹配、扫全部匹配文件、命中行封顶 500 字）
-- `tools/recv.ps1 -Mode Query -Id <内容sha256> -Dest <绝对路径> -Size <字节> [-ChunkSize 131072，范围1024–16777216] -Sha256 <同Id> [-ChunkHashes <逗号分隔>|-ChunkHashesFile chunk-hashes.txt]` / `-Mode Finalize -Id <同上> -ConfirmToken <令牌>` / `-Mode SelfTest` — push 接收端（Query=计划，Finalize 按 Query 存下的 meta 组装终验落地，不再传 Dest/Size/Sha256）
-- `tools/send.ps1 -Mode Split -Path <绝对路径> [-ChunkSize 131072，范围1024–16777216]` / `-Mode Cleanup -Id <sha256>` / `-Mode SelfTest` — pull 发送端（Split 切块进 staging 并返回逐块哈希，Cleanup 删 staging）
-- `tools/fileops.ps1 -Mode PlanDelete|Delete -Path <文件> [-ConfirmToken <令牌>]` / `-Mode SelfTest` — 受确认门保护的删除（目录删除直接拒绝；计划含 size/mtime 供人确认）
+- `tools/recv.ps1 -Mode Query -Id <内容sha256> -Dest <绝对路径> -Size <字节> [-ChunkSize 131072，范围1024–16777216] -Sha256 <载荷sha256> [-ChunkHashes <逗号分隔>|-ChunkHashesFile chunk-hashes.txt|chunk-hashes-<id>-<载荷sha>-<16hex>.txt] [-Encoding none|gzip -OrigSize <原大小> -OrigSha256 <同Id>]` / `-Mode Finalize -Id <同上> -ConfirmToken <令牌> [-GrantToken <grant令牌>]` / `-Mode SelfTest` — push 接收端（Query=计划，Finalize 按 Query 存下的 meta 组装终验落地，不再传 Dest/Size/Sha256；gzip 时 Size/Sha256 描述压缩载荷、Id=OrigSha256，解压精确大小上限防压缩炸弹；staging 根/目录/块/meta 为链接时 `staging_link` 拒绝）
+- `tools/send.ps1 -Mode Split -Path <绝对路径> [-ChunkSize 131072，范围1024–16777216] [-Compress 0|1]` / `-Mode Hash -Path <绝对路径>` / `-Mode Cleanup -Id <sha256>` / `-Mode SelfTest` — pull 发送端（Split 切块进 staging 并返回逐块哈希，`-Compress 1` 时可压缩文件先 gzip 再切块；Hash 只回 size/sha256 供增量跳过；Cleanup 删 staging 且不递归跟随链接）
+- `tools/fileops.ps1 -Mode PlanDelete|Delete -Path <文件> [-ConfirmToken <令牌>] [-GrantToken <grant令牌>]` / `-Mode SelfTest` — 受确认门保护的删除（目录删除直接拒绝；计划含 size/mtime 供人确认）
+- `tools/grant.ps1 -Mode PlanGrant [-Actions write,delete] [-ScopeRoots <分号分隔目录>] [-TtlSec 3600] [-MaxUses 20] [-ApprovalMode each|first]` / `-Mode IssueGrant <同规格参数> -ConfirmToken <令牌>` / `-Mode Revoke -GrantToken <令牌>` / `-Mode List` / `-Mode SelfTest` — grant 限额令牌发放（两步门）；config `grantMode=off` 默认，`required` 时写/删须有效 grant（白名单子集范围+有效期+次数上限，账本只存哈希）。防误操作/配额纪律，非安全边界
+- `tools/approval.ps1 -Mode SelfTest|TestPopup|TestPopupDirect` — 带外审批弹窗内层；config `approvalMode=off` 默认 / `shadow` 只记审计 / `required` 删除与覆盖写须桌面弹窗批准（中文界面，拒绝默认焦点、超时=拒绝、批准绑计划摘要）。同 Windows 用户防误操作，非安全边界；派发通道被终端策略拦截时 fail-closed
+- Git 证据：recv Finalize / fileops Delete 回执附 `evidence`（Git 本身采集状态/diff 统计，默认开、diff 正文默认关，永不阻塞写操作，降级带原因码）
 - `tools/uitree.ps1 [-ProcessName <进程名>] [-WindowTitle <标题子串>] [-MaxDepth 6，钳制1–12] [-MaxNodes 500，钳制1–5000] [-SelfTest]` — UI Automation 控件树只读 JSON（类型/名称/AutomationId/类名/矩形），替代多数截图做验收（敏感读，见安全模型）。无选择器=前台窗口；标题纯子串匹配（通配符不生效）；多窗口命中取第一个
 - `tools/shot.ps1 [-ProcessName <进程名>] [-WindowTitle <标题子串>] [-FullScreen] [-OutPath <绝对路径.png>] [-SelfTest]` — 按需截图到白名单写目录内的新临时 PNG（默认落第一个 writeRoot 的 `.agent-bridge-tmp\` 子目录；显式 `-OutPath` 已存在时拒绝覆盖、必须 `.png` 后缀。无选择器=前台窗口，`-FullScreen`=主显示器且忽略窗口选择器；最小化窗口拒绝出图。仅视觉验收，拉回核验后经 fileops 确认门删除，不抢前台；敏感读，见安全模型）
-- `tools/agent-transfer.py push|pull <源> <目标> [--host <别名>] [--remote-dir <工具目录>] [--ssh-config <路径>] [--yes-overwrite（仅push）] [--max-chunks N]` — Agent 侧传输驱动（Python 3.8+），自动走计划→令牌→终验流程；push 覆盖已有文件时默认停下等人工确认（`--yes-overwrite`），pull 覆盖本地已有文件无此停顿（验哈希后原子替换，上层先确认）；`--max-chunks` 是模拟中断的测试开关（跳过 Finalize/Cleanup，staging 残留）。配置也可走环境变量 `AGENT_BRIDGE_HOST`/`AGENT_BRIDGE_REMOTE_DIR`/`AGENT_BRIDGE_SSH_CONFIG`，`--help` 有完整说明。进度行走 stdout，最后一行是 JSON 结果；失败退出码非零、错误走 stderr
+- `tools/agent-transfer.py push|pull <源> <目标> [--host <别名>] [--remote-dir <工具目录>] [--ssh-config <路径>] [--yes-overwrite（仅push）] [--grant-token <令牌>（仅push）] [--no-compress] [--no-mux] [--max-chunks N]` — Agent 侧传输驱动（Python 3.8+），自动走计划→令牌→终验流程；push 覆盖已有文件时默认停下等人工确认（`--yes-overwrite`），pull 覆盖本地已有文件无此停顿（验哈希后原子替换，上层先确认）；`--grant-token`（或环境变量 `AGENT_BRIDGE_GRANT_TOKEN`）供 `grantMode=required` 时携带 grant；`--no-compress` 关 gzip 载荷压缩，`--no-mux`（或 `AGENT_BRIDGE_NO_MUX`）关 SSH 连接复用；批量 scp 每组 16 块、只尝试一次，失败立即回退逐块（push 先重查已落地块跳过）；`--max-chunks` 是模拟中断的测试开关（跳过 Finalize/Cleanup，staging 残留）。配置也可走环境变量 `AGENT_BRIDGE_HOST`/`AGENT_BRIDGE_REMOTE_DIR`/`AGENT_BRIDGE_SSH_CONFIG`，`--help` 有完整说明。进度行走 stdout，最后一行是 JSON 结果；失败退出码非零、错误走 stderr
 
-每个 `.ps1` 支持自测：status/search/uitree/shot 用 `-SelfTest`，recv/send/fileops 用 `-Mode SelfTest`；`ok:false` 时退出码非零（CI 同时校验 JSON 的 `ok` 与退出码）。**SelfTest 只验脚本能加载+白名单/路径逻辑自检，不验 config、不验桌面派发、不验传输**——真验收照 [docs/setup.md](docs/setup.md) 清单逐项做。uitree/shot 说明：SSH 会话在 Session 0 看不到桌面，工具会经一次性计划任务（创建→启动→停任务并注销，无常驻）把自己派发进交互会话执行，任务动作直连 `powershell.exe -File "<脚本>" -Inner -ArgsFile "<.state 下 JSON>"`，调用方数据只走 JSON 参数文件、不拼命令行；60 秒无结果报 `dispatch_timeout`。窗口截图复制屏幕像素，被遮挡窗口会把遮挡物截进去、最小化窗口拒绝出图，工具不抢前台；混合 DPI 多显示器下矩形可能偏移，工具不做校正。派发以 SSH 登录用户（`$env:USERNAME`）的交互会话运行：SSH 登录用户与桌面用户不同、锁屏、无人登录时派发会超时失败；超时后内层若已在跑，停任务是尽力而为，可能在 `.state/` 留下迟到结果文件、或在目标路径留下迟到截图，事后应检查清理。
+每个 `.ps1` 支持自测：status/search/uitree/shot 用 `-SelfTest`，recv/send/fileops/grant/approval 用 `-Mode SelfTest`；`ok:false` 时退出码非零（CI 同时校验 JSON 的 `ok` 与退出码）。**SelfTest 只验脚本能加载+白名单/路径逻辑自检，不验 config、不验桌面派发、不验传输**——真验收照 [docs/setup.md](docs/setup.md) 清单逐项做。uitree/shot 说明：SSH 会话在 Session 0 看不到桌面，工具会经一次性计划任务（创建→启动→停任务并注销，无常驻）把自己派发进交互会话执行，任务动作直连 `powershell.exe -File "<脚本>" -Inner -ArgsFile "<.state 下 JSON>"`，调用方数据只走 JSON 参数文件、不拼命令行；60 秒无结果报 `dispatch_timeout`。窗口截图复制屏幕像素，被遮挡窗口会把遮挡物截进去、最小化窗口拒绝出图，工具不抢前台；混合 DPI 多显示器下矩形可能偏移，工具不做校正。派发以 SSH 登录用户（`$env:USERNAME`）的交互会话运行：SSH 登录用户与桌面用户不同、锁屏、无人登录时派发会超时失败；超时后内层若已在跑，停任务是尽力而为，可能在 `.state/` 留下迟到结果文件、或在目标路径留下迟到截图，事后应检查清理。
 
-**已知限制（如实）**：同一文件内容（同一 Id）的并发传输/同目标并发写未做互斥，上层应单飞调用；单文件块数上限 999999（驱动固定 128KiB 分块时约 122GiB，超限前置拒绝）；staging 是完整副本——电脑侧在工具目录 `.staging/<sha256>/`，Agent 侧在驱动同目录 `.staging/push-<sha256>/`（主要留哈希清单）与 `.staging/pull-<sha256>/`（留分块）。push/pull 成功后自动清理（pull 的远端 Cleanup 失败只告警、副本留电脑侧），放弃/中断/`--max-chunks` 的传输会留残留需手动删。磁盘峰值：接收侧组装时 staging 分块与组装临时文件并存，约需两份文件大小的额外空间（覆盖时旧文件另计），发送侧 staging 约一份；令牌默认 600 秒过期，驱动在慢链路下（约 480 秒后）会自动续签，但若把 `confirmTokenTtlSec` 调到远小于传输时长仍可能过期（重跑即续传）；pull 覆盖 Agent 侧本地已有文件无人工确认门（验哈希后才原子替换，失败不毁原文件，但上层应先向人确认）；工具层要求 Windows PowerShell 5.1（`powershell.exe`），pwsh 7 未测；scp 依赖现代 OpenSSH 的 SFTP 模式处理含空格路径，老版本 scp 协议下工具目录/目标路径避免空格与特殊字符。工具目录说明见 [tools/README.md](tools/README.md)。
+**已知限制（如实）**：同一文件内容（同一 Id）的并发传输/同目标并发写未做互斥，上层应单飞调用；单文件块数上限 999999（驱动固定 128KiB 分块时约 122GiB，超限前置拒绝）；staging 是完整副本——电脑侧在工具目录 `.staging/<sha256>/`，Agent 侧在驱动同目录 `.staging/push-<sha256>/`（主要留哈希清单）与 `.staging/pull-<sha256>/`（留分块）。push/pull 成功后自动清理（pull 的远端 Cleanup 失败只告警、副本留电脑侧），放弃/中断/`--max-chunks` 的传输会留残留需手动删。磁盘峰值：接收侧组装时 staging 分块与组装临时文件并存，约需两份文件大小的额外空间（覆盖时旧文件另计），发送侧 staging 约一份；令牌默认 600 秒过期，驱动在慢链路下（约 480 秒后）会自动续签，但若把 `confirmTokenTtlSec` 调到远小于传输时长仍可能过期（重跑即续传）；pull 覆盖 Agent 侧本地已有文件无人工确认门（验哈希后才原子替换，失败不毁原文件，但上层应先向人确认）；工具层要求 Windows PowerShell 5.1（`powershell.exe`），pwsh 7 未测；scp 依赖现代 OpenSSH 的 SFTP 模式处理含空格路径，老版本 scp 协议下工具目录/目标路径避免空格与特殊字符。staging 链接防护是检查时点防护：Query/Finalize/Split/Cleanup 会拒绝 staging 根/`<id>` 目录/块/meta/payload 为 symlink/junction，清理只删链接本身不递归跟随；但驱动 scp 发块发生在 Query 检查之后，同用户进程在检查后预埋同名块链接仍可能让 scp 写穿（Finalize 会拒绝读/清理，写穿已发生）——真隔离需 ForceCommand/禁 scp 直达（路线图）。模式字段（grantMode/approvalMode/evidenceMode）写错 fail-safe 回退并以 stderr `config_warning` + 回执 `configWarnings`（recv/fileops/status）出声，其余工具只有 stderr；数值字段仍钳制不警告。Git 证据对含特殊字符（引号/换行）文件名的 porcelain 引号路径匹配可能漏报 fileStatus，未跟踪/被忽略目标的 diff 为空（靠 porcelain/check-ignore 判定，`targetIgnored`/`fileStatus=ignored` 标明）。工具目录说明见 [tools/README.md](tools/README.md)。
 
 ## 快速开始
 
@@ -124,9 +127,10 @@ python3 tools/agent-transfer.py push ./file.zip 'C:\AgentBridge\workspace\file.z
 
 ## 版本对应
 
-- 仓库 **v0.3.3** = 工具层 **2.1.3**（`tools/common.ps1` 中 `$BridgeVersion`，每个工具的 JSON 输出带 `version` 字段；`agent-transfer.py` 与工具层同版本，push/pull 入口校验到远端版本不一致时驱动会告警）
+- 仓库 **v0.4.0** = 工具层 **2.2.0**（阶段1：连接复用/压缩/增量、grant 限额令牌、减调用、Git 证据、带外审批；grant/approval 默认 off；`tools/common.ps1` 中 `$BridgeVersion`，每个工具 JSON 带 `version`，驱动同版本且入口校验远端版本不一致时告警）
+- 仓库 v0.3.3 = 工具层 2.1.3
 - 仓库 v0.3.2 = 工具层 2.1.2；仓库 v0.3.1 = 工具层 2.1.1（未发布，修复并入 v0.3.2）；仓库 v0.3.0 = 工具层 2.1.0。升级/回滚步骤见 [docs/setup.md 第 8 节](docs/setup.md#8-升级与回滚)（云端驱动与电脑侧工具层同批升级）
-- 一期工具层 1.1.0（状态/搜索/分块续传）；二期 2.0.0 新增白名单、确认门、审计、每块哈希、配置化；三期 2.1.0 新增 uitree 控件树只读与 shot 按需截图（白名单内临时文件）；2.1.1 为 P0 修复（表述诚实化、shot 默认路径与拒覆盖、注入/穿越修复、审计补齐）；2.1.2 为 12 维审查修复（令牌绑计划摘要+加锁、传输驱动注入/穿越/覆盖保护、哈希清单走文件、结构件补齐）；2.1.3 修交互会话派发（见 [CHANGELOG.md](CHANGELOG.md)）
+- 一期工具层 1.1.0（状态/搜索/分块续传）；二期 2.0.0 新增白名单、确认门、审计、每块哈希、配置化；三期 2.1.0 新增 uitree 控件树只读与 shot 按需截图（白名单内临时文件）；2.1.1 为 P0 修复（表述诚实化、shot 默认路径与拒覆盖、注入/穿越修复、审计补齐）；2.1.2 为 12 维审查修复（令牌绑计划摘要+加锁、传输驱动注入/穿越/覆盖保护、哈希清单走文件、结构件补齐）；2.1.3 修交互会话派发；2.2.0 阶段1安全大批四步（见 [CHANGELOG.md](CHANGELOG.md)）
 
 ## 路线图
 
@@ -135,6 +139,7 @@ python3 tools/agent-transfer.py push ./file.zip 'C:\AgentBridge\workspace\file.z
 - [x] 晚高峰速度复测（实测数据表已补，手机热点场景）
 - [x] 三期：UI 控件树文本（替代多数截图）、按需截图
 - [ ] 真边界改造：sshd `ForceCommand` 固定分发器（密钥只能调工具层）+ 禁止 scp 直达任意路径——在此之前工具层只是编排纪律，不是安全边界
+- [x] 阶段1安全大批（grant/减调用/Git 证据/带外审批，默认 off）+ 传输小批（连接复用/压缩/增量）
 - [ ] 上层模块适配：统一调用、健康检查、并发锁
 - [ ] 一键安装脚本
 

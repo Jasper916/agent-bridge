@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agent-bridge transfer v2.1.3 - chunked resumable push/pull over SSH.
+"""agent-bridge transfer v2.2.0 - chunked resumable push/pull over SSH.
 
 Requires Python 3.8+ and OpenSSH ssh/scp on PATH. ssh runs with
 BatchMode (no password/host-key prompts: pre-trust the host key and use
@@ -38,9 +38,9 @@ Usage:
   agent-transfer.py push <local_file> <remote_dest_path> [--yes-overwrite]
   agent-transfer.py pull <remote_path> <local_dest>
 """
-import argparse, base64, hashlib, json, os, re, secrets, subprocess, sys, time
+import argparse, base64, gzip, hashlib, json, os, re, secrets, subprocess, sys, tempfile, time
 
-VERSION = "2.1.3"
+VERSION = "2.2.0"
 CHUNK = 131072  # 128KB: larger chunks get cut by slow relay links (measured)
 STAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".staging")
 SHA_RE = re.compile(r"^[0-9a-f]{64}\Z")
@@ -59,6 +59,64 @@ WIN_ABS_RE = re.compile(r"^([A-Za-z]:[\\/]|\\\\)")
 TOKEN_REFRESH_AFTER_SEC = 480
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
+# Compression (stage-1 small batch, unreleased): gzip the payload before
+# chunking when it clearly pays. Hashes that gate the transfer are the
+# payload's; the ORIGINAL file hash/size travel alongside and are verified
+# after decompression on the receiving side. Already-compressed formats
+# skip by extension; everything else is decided by a sample ratio so we
+# never burn CPU (or expand the payload) on incompressible data.
+COMPRESS_MIN_SIZE = 65536
+COMPRESS_SAMPLE = 262144
+COMPRESS_MAX_RATIO = 0.90
+INCOMPRESSIBLE_EXTS = {
+    ".zip", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".zst", ".lz4",
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp3", ".mp4", ".mkv",
+    ".avi", ".mov", ".pdf", ".docx", ".xlsx", ".pptx", ".jar", ".whl",
+}
+# Decompression bomb cap: refuse payloads claiming an original size above
+# this, and abort decompression the moment output exceeds the claimed
+# original size (exact-size contract, verified by hash afterwards).
+MAX_ORIG_SIZE = 999999 * CHUNK
+
+
+def decide_compress(path, size):
+    if size < COMPRESS_MIN_SIZE:
+        return False
+    if os.path.splitext(path)[1].lower() in INCOMPRESSIBLE_EXTS:
+        return False
+    with open(path, "rb") as f:
+        sample = f.read(COMPRESS_SAMPLE)
+    if not sample:
+        return False
+    return len(gzip.compress(sample, compresslevel=6)) < len(sample) * COMPRESS_MAX_RATIO
+
+
+def gzip_file(src, dst):
+    with open(src, "rb") as fin, open(dst, "wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw,
+                           compresslevel=6, mtime=0) as gz:
+            for b in iter(lambda: fin.read(1 << 20), b""):
+                gz.write(b)
+
+
+def gunzip_capped(src, dst, orig_size):
+    """Decompress src to dst, aborting if output exceeds orig_size."""
+    if orig_size < 0 or orig_size > MAX_ORIG_SIZE:
+        raise RuntimeError(f"claimed original size {orig_size} out of bounds")
+    written = 0
+    with open(src, "rb") as raw, gzip.GzipFile(fileobj=raw, mode="rb") as gz, \
+            open(dst, "wb") as out:
+        while True:
+            b = gz.read(1 << 20)
+            if not b:
+                break
+            written += len(b)
+            if written > orig_size:
+                raise RuntimeError("decompressed output exceeds claimed "
+                                   "original size; refusing (bomb cap)")
+            out.write(b)
+    if written != orig_size:
+        raise RuntimeError(f"decompressed size {written} != claimed {orig_size}")
 
 
 def require_windows_abs(path, what):
@@ -75,19 +133,60 @@ def check_remote_version(q):
 
 
 class Bridge:
-    def __init__(self, host, remote_dir, ssh_config=None):
+    def __init__(self, host, remote_dir, ssh_config=None, mux=True):
         if not HOST_RE.match(host or ""):
             raise ValueError(f"invalid --host {host!r}: use an ssh config alias "
                              f"or hostname (no leading '-', no spaces/options)")
         require_windows_abs(remote_dir, "--remote-dir")
         self.host = host
         self.remote_dir = remote_dir.rstrip("\\/")
-        self.ssh = ["ssh", "-T"] + SSH_OPTS
-        self.scp = ["scp"] + SSH_OPTS
-        if ssh_config:
-            self.ssh += ["-F", ssh_config]
-            self.scp += ["-F", ssh_config]
-        self.ssh.append(host)
+        self.ssh_config = ssh_config
+        # Connection reuse: measured small-file transfers are dominated by
+        # per-call SSH handshake over slow relay links. ControlMaster=auto
+        # keeps one master connection (ControlPersist) that later ssh/scp
+        # calls reuse. The control socket lives in a private temp dir
+        # (0700); %C hashes host/port/user so aliases never collide and no
+        # path-length or weird-character issue arises. Any mux failure
+        # falls back to plain connections (see _disable_mux) instead of
+        # blocking the transfer.
+        self.mux_opts = []
+        if mux and os.name != "nt":
+            try:
+                mux_dir = os.path.join(tempfile.gettempdir(),
+                                       f"agent-bridge-mux-{os.getuid()}")
+                os.makedirs(mux_dir, mode=0o700, exist_ok=True)
+                if os.path.islink(mux_dir):
+                    raise OSError("mux dir is a symlink")
+                os.chmod(mux_dir, 0o700)
+                self.mux_opts = ["-o", "ControlMaster=auto",
+                                 "-o", f"ControlPath={mux_dir}/%C",
+                                 "-o", "ControlPersist=120"]
+            except OSError:
+                self.mux_opts = []
+        self._build_cmds()
+
+    def _build_cmds(self):
+        self.ssh = ["ssh", "-T"] + SSH_OPTS + self.mux_opts
+        self.scp = ["scp"] + SSH_OPTS + self.mux_opts
+        if self.ssh_config:
+            self.ssh += ["-F", self.ssh_config]
+            self.scp += ["-F", self.ssh_config]
+        self.ssh.append(self.host)
+
+    def _disable_mux(self):
+        if self.mux_opts:
+            print("warning: ssh connection reuse failed; falling back to "
+                  "plain connections", file=sys.stderr, flush=True)
+            self.mux_opts = []
+            self._build_cmds()
+            return True
+        return False
+
+    @staticmethod
+    def _is_mux_error(text):
+        t = (text or "").lower()
+        return ("control socket" in t or "mux_client" in t
+                or "master process" in t or "controlpath" in t)
 
     @staticmethod
     def ps_quote(value):
@@ -117,6 +216,11 @@ class Bridge:
     def run_json(self, cmd, timeout=300):
         try:
             p = subprocess.run(self.ssh + [cmd], capture_output=True, timeout=timeout)
+            if p.returncode != 0 and self.mux_opts and self._is_mux_error(
+                    p.stderr.decode("utf-8", "replace")):
+                self._disable_mux()
+                p = subprocess.run(self.ssh + [cmd], capture_output=True,
+                                   timeout=timeout)
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"remote call timed out after {timeout}s "
                                f"(link down, or remote tool hung)")
@@ -126,6 +230,14 @@ class Bridge:
             # not land; surface that instead of swallowing stderr.
             print(f"warning: remote audit log write failed: {err.strip()[:300]}",
                   file=sys.stderr, flush=True)
+        if "config_warning" in err:
+            # Invalid grantMode/approvalMode/evidenceMode on the
+            # Windows side fell back fail-safe (off/on); the user may
+            # believe a protection is on that is not. Surface it.
+            for line in err.splitlines():
+                if "config_warning" in line:
+                    print(f"warning: remote {line.strip()[:300]}",
+                          file=sys.stderr, flush=True)
         out = p.stdout.decode("utf-8", "replace").strip()
         if not out:
             raise RuntimeError(f"empty remote reply rc={p.returncode}: "
@@ -141,17 +253,46 @@ class Bridge:
         return result
 
     def scp_file(self, src, dst, timeout=600, retries=8):
+        self._scp([src, dst], timeout, retries)
+
+    def scp_batch(self, srcs, dst_dir, timeout=600, retries=1, group=16):
+        """Many sources, one scp invocation per group of chunks.
+
+        Stage-1 call reduction: per-chunk scp paid a full SSH channel
+        setup per 128KB chunk, eating the mux benefit on small files.
+        Group size is 16 chunks (2MiB), not 64: on a slow relay link
+        (~12KB/s measured) a 64-chunk group needs ~11 minutes, past
+        the 600s timeout, and retrying the whole group multiplied
+        the waste. A batch group gets ONE attempt; on failure the
+        caller immediately falls back to per-chunk transfer (push
+        re-queries existing chunks first so landed chunks are not
+        re-sent; pull hash-checks locally), so a dead/slow batch
+        never amplifies into whole-group retries. Callers still
+        verify every chunk hash afterwards, so batching changes
+        call count only, never a validation point.
+        """
+        for i in range(0, len(srcs), group):
+            self._scp(list(srcs[i:i + group]) + [dst_dir], timeout, retries)
+
+    def _scp(self, args, timeout=600, retries=8):
         # Local source paths starting with '-' would be read as scp options;
         # our staging paths are absolute, and remote specs start with host:.
+        # Enforce it instead of assuming it (batch sources included).
+        for a in args:
+            if a.startswith("-"):
+                raise ValueError(f"refusing scp argument starting with '-': {a!r}")
         last_err = ""
         for attempt in range(1, retries + 1):
             try:
-                p = subprocess.run(self.scp + [src, dst], capture_output=True,
+                p = subprocess.run(self.scp + args, capture_output=True,
                                    timeout=timeout)
                 if p.returncode == 0:
                     return
-                last_err = (f"rc={p.returncode}: "
-                            f"{p.stderr.decode('utf-8', 'replace')[:500]}")
+                err_text = p.stderr.decode("utf-8", "replace")
+                if self.mux_opts and self._is_mux_error(err_text):
+                    self._disable_mux()
+                    continue
+                last_err = f"rc={p.returncode}: {err_text[:500]}"
             except subprocess.TimeoutExpired:
                 last_err = f"timed out after {timeout}s"
             if attempt < retries:
@@ -194,50 +335,138 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def push(bridge, local, dest, max_chunks=None, yes_overwrite=False):
+def push(bridge, local, dest, max_chunks=None, yes_overwrite=False,
+         compress=True, grant_token=None):
     require_windows_abs(dest, "push destination")
     if not os.path.isfile(local):
         raise ValueError(f"local source is not a file: {local}")
-    size = os.path.getsize(local)
-    sha = sha256_file(local)
-    n = (size + CHUNK - 1) // CHUNK if size else 0
-    with open(local, "rb") as f:
-        chunk_hashes = [sha256_bytes(f.read(CHUNK)) for _ in range(n)]
-    if os.path.getsize(local) != size:
+    orig_size = os.path.getsize(local)
+    orig_sha = sha256_file(local)
+    if os.path.getsize(local) != orig_size:
         raise RuntimeError("local file changed size while hashing; re-run")
+    # Payload = what actually crosses the link (gzip when it pays).
+    # Id stays the ORIGINAL hash (staging identity + incremental key);
+    # -Sha256/-Size describe the payload, -OrigSha256/-OrigSize the file
+    # recv must reproduce and verify after decompression.
+    encoding = "none"
+    payload_path, payload_tmp = local, None
+    if compress and decide_compress(local, orig_size):
+        stage0 = os.path.join(STAGE, "push-" + orig_sha)
+        ensure_stage(stage0)
+        payload_tmp = os.path.join(stage0, "payload.gz")
+        unlink_if_symlink(payload_tmp)
+        gzip_file(local, payload_tmp)
+        if os.path.getsize(payload_tmp) < orig_size * COMPRESS_MAX_RATIO:
+            encoding, payload_path = "gzip", payload_tmp
+        else:
+            os.remove(payload_tmp)
+            payload_tmp = None
+    size = os.path.getsize(payload_path)
+    sha = sha256_file(payload_path)
+    n = (size + CHUNK - 1) // CHUNK if size else 0
+    with open(payload_path, "rb") as f:
+        chunk_hashes = [sha256_bytes(f.read(CHUNK)) for _ in range(n)]
 
-    def query(with_hashes_file):
+    def query(hashes_file=None):
         # Chunk hashes travel as a staging FILE, not on the command line:
         # inline, -EncodedCommand expansion hits the Windows ~32K command
-        # line limit at roughly 24MB of payload.
-        pairs = [("-Mode", "Query"), ("-Id", sha), ("-Dest", dest),
+        # line limit at roughly 24MB of payload. Encoding params are only
+        # sent when compressing, so an uncompressed push speaks the exact
+        # old protocol; a compressed push to an old recv fails loudly on
+        # the unknown parameter (never silently) and push() retries plain.
+        pairs = [("-Mode", "Query"), ("-Id", orig_sha), ("-Dest", dest),
                  ("-Size", size), ("-ChunkSize", CHUNK), ("-Sha256", sha)]
-        if with_hashes_file:
-            pairs.append(("-ChunkHashesFile", "chunk-hashes.txt"))
+        if encoding == "gzip":
+            pairs += [("-Encoding", "gzip"), ("-OrigSize", orig_size),
+                      ("-OrigSha256", orig_sha)]
+        if hashes_file:
+            pairs.append(("-ChunkHashesFile", hashes_file))
         return bridge.run_json(bridge.ps("recv.ps1", *pairs))
 
-    # Plan step 1 (no hashes yet): creates staging, reports overwrite.
-    # The confirm token only proves this program saw the plan. A human
-    # must approve overwriting; stop before sending anything.
-    # Re-running with --yes-overwrite resumes from existing chunks.
-    q = query(False)
-    check_remote_version(q)
-    if q.get("overwrite") and not yes_overwrite:
-        raise SystemExit(
-            f"overwrite needs human confirmation: {dest} already exists "
-            f"(size={size}). Confirm with a human, then re-run with "
-            f"--yes-overwrite.")
-    stage = os.path.join(STAGE, "push-" + sha)
+    # Merged plan (stage-1 call reduction): hashes file lands in the
+    # staging ROOT first (chunk-hashes-<id>-<payloadSha>.txt), then ONE Query returns
+    # overwrite + hash-verified existing + confirm token. Previously
+    # Query(no hashes) -> scp hashes -> Query(hashes) cost an extra
+    # PowerShell cold start. Validation is unchanged: allowlist, params,
+    # hash count/format, token binding all still happen in that Query;
+    # sending the hashes file before the overwrite gate only touches
+    # staging, never the destination. Old recv (rejects the root name
+    # with bad_hashes_file) or a missing staging root falls back to the
+    # two-Query flow. The confirm token only proves this program saw
+    # the plan; a human must approve overwriting.
+    stage = os.path.join(STAGE, "push-" + orig_sha)
     ensure_stage(stage)
+    hashes_path = None
     if n:
         hashes_path = os.path.join(stage, "chunk-hashes.txt")
         unlink_if_symlink(hashes_path)
         with open(hashes_path, "w", encoding="ascii", newline="\n") as f:
             f.write("\n".join(chunk_hashes) + "\n")
-        bridge.scp_file(hashes_path, bridge.remote_scp_path(
-            f"{bridge.remote_dir}\\.staging\\{sha}\\chunk-hashes.txt"))
-        # Plan step 2: hash-verified existing-chunk report + fresh token.
-        q = query(True)
+    q = None
+    if n:
+        # Random suffix: concurrent pushes of identical content share
+        # id+payload hashes; without it they would race on one root
+        # file (identical content, but one Query's consume would make
+        # the other fall back). recv validates the exact shape.
+        hashes_name = f"chunk-hashes-{orig_sha}-{sha}-{secrets.token_hex(8)}.txt"
+        try:
+            bridge.scp_file(hashes_path, bridge.remote_scp_path(
+                f"{bridge.remote_dir}\\.staging\\{hashes_name}"),
+                retries=1)
+            q = query(hashes_name)
+        except RuntimeError as e:
+            msg = str(e).lower()
+            if encoding == "gzip" and "parameter" in msg:
+                print("warning: remote recv does not support compression "
+                      "(old version); retrying uncompressed", file=sys.stderr,
+                      flush=True)
+                if payload_tmp and os.path.exists(payload_tmp):
+                    os.remove(payload_tmp)
+                return push(bridge, local, dest, max_chunks,
+                            yes_overwrite=yes_overwrite, compress=False,
+                            grant_token=grant_token)
+            if "bad_hashes_file" not in msg and "scp failed" not in msg:
+                raise
+            print("warning: merged plan unavailable (old recv or no "
+                  "staging root); falling back to two-Query plan",
+                  file=sys.stderr, flush=True)
+            q = None
+    if q is None:
+        try:
+            q = query()
+        except RuntimeError as e:
+            if encoding == "gzip" and "parameter" in str(e).lower():
+                print("warning: remote recv does not support compression "
+                      "(old version); retrying uncompressed", file=sys.stderr,
+                      flush=True)
+                if payload_tmp and os.path.exists(payload_tmp):
+                    os.remove(payload_tmp)
+                return push(bridge, local, dest, max_chunks,
+                            yes_overwrite=yes_overwrite, compress=False,
+                            grant_token=grant_token)
+            raise
+        if n and q.get("destSha256") != orig_sha and \
+                not (q.get("overwrite") and not yes_overwrite):
+            bridge.scp_file(hashes_path, bridge.remote_scp_path(
+                f"{bridge.remote_dir}\\.staging\\{orig_sha}\\chunk-hashes.txt"))
+            q = query("chunk-hashes.txt")
+    check_remote_version(q)
+    if q.get("destSha256") == orig_sha:
+        # Incremental whole-file skip: destination already holds exactly
+        # these bytes. No overwrite happens, so no human gate is needed.
+        print(json.dumps({"tool": "transfer", "version": VERSION, "op": "push",
+                          "size": orig_size, "sha256": orig_sha,
+                          "encoding": encoding, "skippedBytes": orig_size,
+                          "sentBytes": 0, "note": "dest already identical"},
+                         ensure_ascii=False))
+        if payload_tmp and os.path.exists(payload_tmp):
+            os.remove(payload_tmp)
+        return {"skippedBytes": orig_size}
+    if q.get("overwrite") and not yes_overwrite:
+        raise SystemExit(
+            f"overwrite needs human confirmation: {dest} already exists "
+            f"(size={size}). Confirm with a human, then re-run with "
+            f"--yes-overwrite.")
     token = q.get("confirmToken")
     if not token:
         raise RuntimeError(f"remote Query returned no confirmToken: {q}")
@@ -252,7 +481,12 @@ def push(bridge, local, dest, max_chunks=None, yes_overwrite=False):
         print(f"(simulated interrupt: sending only first {len(missing)} missing chunks)", flush=True)
     sent_bytes = 0
     t0 = time.time()
-    with open(local, "rb") as f:
+    # Batch chunk transfer: one scp invocation per 64 chunks instead of
+    # one per chunk. Finalize still hash-verifies every chunk and the
+    # whole file; a batch failure falls back to per-chunk sends (which
+    # resume-skip anything that did land, via the next Query).
+    chunk_paths = []
+    with open(payload_path, "rb") as f:
         for i in missing:
             f.seek(i * CHUNK)
             data = f.read(CHUNK)
@@ -260,15 +494,51 @@ def push(bridge, local, dest, max_chunks=None, yes_overwrite=False):
             unlink_if_symlink(cpath)
             with open(cpath, "wb") as cf:
                 cf.write(data)
-            bridge.scp_file(cpath, bridge.remote_scp_path(
-                f"{bridge.remote_dir}\\.staging\\{sha}\\chunk-{i:06d}"))
-            os.remove(cpath)
+            chunk_paths.append(cpath)
             sent_bytes += len(data)
-            print(f"  chunk {i} sent ({len(data)} bytes)", flush=True)
+    if chunk_paths:
+        remote_stage = bridge.remote_scp_path(
+            f"{bridge.remote_dir}\\.staging\\{orig_sha}") + "/"
+        try:
+            bridge.scp_batch(chunk_paths, remote_stage)
+            print(f"  {len(chunk_paths)} chunks sent (batch)", flush=True)
+        except RuntimeError as e:
+            print(f"warning: batch chunk send failed ({e}); "
+                  f"falling back to per-chunk", file=sys.stderr, flush=True)
+            # A failed batch may still have landed some chunks (scp
+            # sends sequentially). Re-query hash-verified existing
+            # chunks and skip those instead of re-sending the whole
+            # set over the slow link that just failed; the re-plan
+            # also refreshes the confirm token. If the re-query
+            # itself fails, send everything (correct, just slower).
+            landed = set()
+            try:
+                q2 = query("chunk-hashes.txt" if n else None)
+                landed = {i for i in q2.get("existing", [])
+                          if isinstance(i, int) and 0 <= i < n}
+                if q2.get("confirmToken"):
+                    token, token_at = q2["confirmToken"], time.time()
+                if landed:
+                    print(f"  batch had landed {len(landed)} chunk(s); "
+                          f"skipping those", flush=True)
+            except RuntimeError:
+                landed = set()
+            for i, cpath in zip(missing, chunk_paths):
+                if i in landed:
+                    sent_bytes -= os.path.getsize(cpath)
+                    continue
+                bridge.scp_file(cpath, bridge.remote_scp_path(
+                    f"{bridge.remote_dir}\\.staging\\{orig_sha}\\chunk-{i:06d}"))
+                print(f"  chunk {i} sent", flush=True)
+        for cpath in chunk_paths:
+            os.remove(cpath)
     elapsed = time.time() - t0
     rate = round(sent_bytes / elapsed / 1024, 1) if elapsed and sent_bytes else None
-    result = {"tool": "transfer", "version": VERSION, "op": "push", "size": size,
-              "sha256": sha, "chunks": n, "sentChunks": len(missing),
+    skipped = sum(min(CHUNK, size - i * CHUNK) for i in existing)
+    result = {"tool": "transfer", "version": VERSION, "op": "push",
+              "size": orig_size, "sha256": orig_sha, "encoding": encoding,
+              "payloadSize": size, "chunks": n, "sentChunks": len(missing),
+              "skippedBytes": skipped,
               "sentBytes": sent_bytes, "elapsedSec": round(elapsed, 1),
               "kbPerSec": rate, "kbps": rate}  # kbps kept as legacy alias (it is KiB/s)
     if max_chunks is None:
@@ -277,17 +547,23 @@ def push(bridge, local, dest, max_chunks=None, yes_overwrite=False):
             # Re-plan (hashes file is still in staging) for a fresh token.
             # If the destination appeared meanwhile and no human approved
             # overwriting it, stop instead of clobbering it.
-            q = query(bool(n))
+            q = query("chunk-hashes.txt" if n else None)
             if q.get("overwrite") and not yes_overwrite:
                 raise SystemExit(
                     f"overwrite needs human confirmation: {dest} appeared "
                     f"during transfer. Confirm with a human, then re-run "
                     f"with --yes-overwrite (chunks resume).")
             token = q.get("confirmToken") or token
-        fin = bridge.run_json(bridge.ps("recv.ps1", ("-Mode", "Finalize"),
-                                        ("-Id", sha), ("-ConfirmToken", token)))
+        fin_args = [("-Mode", "Finalize"), ("-Id", orig_sha),
+                    ("-ConfirmToken", token)]
+        if grant_token:
+            fin_args.append(("-GrantToken", grant_token))
+        fin = bridge.run_json(bridge.ps("recv.ps1", *fin_args))
+        # Grant/approval denials (grant_*, confirm_required) are never
+        # auto-retried here: a human-denied or quota-exhausted approval
+        # must surface, not loop. run_json already raised on ok=false.
         result["finalize"] = fin
-        if fin.get("sha256") != sha:
+        if fin.get("sha256") != orig_sha:
             raise RuntimeError(f"finalize verify failed: {fin}")
         for name in os.listdir(stage):
             os.remove(os.path.join(stage, name))
@@ -296,14 +572,54 @@ def push(bridge, local, dest, max_chunks=None, yes_overwrite=False):
     return result
 
 
-def pull(bridge, remote, dest, max_chunks=None):
+def pull(bridge, remote, dest, max_chunks=None, compress=True):
     require_windows_abs(remote, "pull source")
     if os.path.isdir(dest):
         raise ValueError(f"local destination is a directory: {dest}")
-    q = bridge.run_json(bridge.ps("send.ps1", ("-Mode", "Split"),
-                                  ("-Path", remote), ("-ChunkSize", CHUNK)))
+    # Incremental whole-file skip: ask for the source hash first (Hash
+    # mode, no split); if the local dest already holds those exact bytes,
+    # transfer nothing. Old send.ps1 lacks Hash mode and refuses loudly;
+    # fall through to Split in that case.
+    if max_chunks is None and os.path.isfile(dest) and not os.path.islink(dest):
+        try:
+            h = bridge.run_json(bridge.ps("send.ps1", ("-Mode", "Hash"),
+                                          ("-Path", remote)))
+            if SHA_RE.match(h.get("sha256") or "") and \
+                    sha256_file(dest) == h["sha256"]:
+                print(json.dumps({"tool": "transfer", "version": VERSION,
+                                  "op": "pull", "size": h.get("size"),
+                                  "sha256": h["sha256"],
+                                  "skippedBytes": h.get("size"),
+                                  "fetchedBytes": 0,
+                                  "note": "dest already identical"},
+                                 ensure_ascii=False))
+                return {"skippedBytes": h.get("size")}
+        except RuntimeError:
+            pass
+    pairs = [("-Mode", "Split"), ("-Path", remote), ("-ChunkSize", CHUNK)]
+    if compress:
+        pairs.append(("-Compress", 1))
+    try:
+        q = bridge.run_json(bridge.ps("send.ps1", *pairs))
+    except RuntimeError as e:
+        if compress and "parameter" in str(e).lower():
+            print("warning: remote send does not support compression "
+                  "(old version); retrying uncompressed", file=sys.stderr,
+                  flush=True)
+            return pull(bridge, remote, dest, max_chunks, compress=False)
+        raise
     check_remote_version(q)
     sha, size, n = q.get("sha256"), q.get("size"), q.get("chunks")
+    encoding = q.get("encoding") or "none"
+    orig_size = q.get("origSize", size)
+    orig_sha = q.get("origSha256", sha)
+    if encoding not in ("none", "gzip") or \
+            not isinstance(orig_size, int) or orig_size < 0 or \
+            orig_size > MAX_ORIG_SIZE or not SHA_RE.match(orig_sha or ""):
+        raise RuntimeError(f"remote returned invalid encoding/orig fields: "
+                           f"{encoding!r}/{orig_size!r}/{orig_sha!r}")
+    if encoding == "none" and (orig_size != size or orig_sha != sha):
+        raise RuntimeError("remote orig fields inconsistent with plain payload")
     chunk_hashes = q.get("chunkHashes") or []
     # Everything below is remote-supplied and becomes local paths / loop
     # bounds / deletion targets. Validate before trusting any of it: a
@@ -334,19 +650,35 @@ def pull(bridge, remote, dest, max_chunks=None):
         print(f"(simulated interrupt: fetching only first {len(missing)} missing chunks)", flush=True)
     got_bytes = 0
     t0 = time.time()
+    # Batch fetch first (one scp per 64 chunks); every chunk is still
+    # hash-verified locally, and only missing/corrupt chunks go through
+    # the per-chunk re-fetch loop below.
+    if missing:
+        for i in missing:
+            unlink_if_symlink(os.path.join(stage, f"chunk-{i:06d}"))
+        try:
+            bridge.scp_batch(
+                [bridge.remote_scp_path(
+                    f"{bridge.remote_dir}\\.staging\\{sha}\\chunk-{i:06d}")
+                 for i in missing],
+                stage + os.sep)
+            print(f"  {len(missing)} chunks fetched (batch)", flush=True)
+        except RuntimeError as e:
+            print(f"warning: batch chunk fetch failed ({e}); "
+                  f"falling back to per-chunk", file=sys.stderr, flush=True)
     for i in missing:
         cpath = os.path.join(stage, f"chunk-{i:06d}")
-        for attempt in range(1, 4):
-            unlink_if_symlink(cpath)
-            bridge.scp_file(bridge.remote_scp_path(
-                f"{bridge.remote_dir}\\.staging\\{sha}\\chunk-{i:06d}"), cpath)
-            if valid_local(i):
-                break
-            print(f"  chunk {i} hash mismatch, re-fetching (attempt {attempt})", flush=True)
-        else:
-            raise RuntimeError(f"chunk {i} still corrupt after re-fetch")
+        if not valid_local(i):
+            for attempt in range(1, 4):
+                unlink_if_symlink(cpath)
+                bridge.scp_file(bridge.remote_scp_path(
+                    f"{bridge.remote_dir}\\.staging\\{sha}\\chunk-{i:06d}"), cpath)
+                if valid_local(i):
+                    break
+                print(f"  chunk {i} hash mismatch, re-fetching (attempt {attempt})", flush=True)
+            else:
+                raise RuntimeError(f"chunk {i} still corrupt after re-fetch")
         got_bytes += os.path.getsize(cpath)
-        print(f"  chunk {i} fetched", flush=True)
     elapsed = time.time() - t0
     rate = round(got_bytes / elapsed / 1024, 1) if elapsed and got_bytes else None
     result = {"tool": "transfer", "version": VERSION, "op": "pull", "size": size,
@@ -381,10 +713,30 @@ def pull(bridge, remote, dest, max_chunks=None):
                     with open(os.path.join(stage, f"chunk-{i:06d}"), "rb") as f:
                         out.write(f.read())
             actual = sha256_file(tmp_dest)
-            result["verified"] = (actual == sha)
             if actual != sha:
-                raise RuntimeError(f"pull sha256 mismatch: {actual} != {sha} "
+                raise RuntimeError(f"pull payload sha256 mismatch: {actual} != {sha} "
                                    f"(existing destination left untouched)")
+            if encoding == "gzip":
+                # Decompress with an exact-size bomb cap, verify the
+                # ORIGINAL hash, only then replace the destination.
+                plain = tmp_dest + ".plain"
+                try:
+                    gunzip_capped(tmp_dest, plain, orig_size)
+                    actual = sha256_file(plain)
+                    if actual != orig_sha:
+                        raise RuntimeError(
+                            f"pull original sha256 mismatch after decompress: "
+                            f"{actual} != {orig_sha} (destination untouched)")
+                    os.replace(plain, tmp_dest)
+                finally:
+                    if os.path.exists(plain):
+                        os.remove(plain)
+            result["verified"] = True
+            result["encoding"] = encoding
+            result["origSize"] = orig_size
+            result["skippedBytes"] = sum(
+                min(CHUNK, size - i * CHUNK)
+                for i in range(n) if i not in set(missing))
             os.replace(tmp_dest, dest_abs)
         except BaseException:
             try:
@@ -431,6 +783,13 @@ if __name__ == "__main__":
                     help="ssh config path (env AGENT_BRIDGE_SSH_CONFIG)")
     ap.add_argument("--max-chunks", type=int, default=None,
                     help="test hook: transfer at most N chunks, skip finalize")
+    ap.add_argument("--no-compress", action="store_true",
+                    help="disable gzip payload compression")
+    ap.add_argument("--no-mux", action="store_true",
+                    help="disable ssh connection reuse (ControlMaster)")
+    ap.add_argument("--grant-token", default=os.environ.get("AGENT_BRIDGE_GRANT_TOKEN"),
+                    help="push only: grant quota token (env AGENT_BRIDGE_GRANT_TOKEN); "
+                         "required when the Windows side sets grantMode=required")
     ap.add_argument("--yes-overwrite", action="store_true",
                     help="push only: a human has confirmed overwriting "
                          "an existing destination file")
@@ -442,10 +801,12 @@ if __name__ == "__main__":
     if a.yes_overwrite and a.op != "push":
         sys.exit("error: --yes-overwrite only applies to push")
     try:
-        bridge = Bridge(a.host, a.remote_dir, a.ssh_config)
+        bridge = Bridge(a.host, a.remote_dir, a.ssh_config,
+                        mux=not a.no_mux and not os.environ.get('AGENT_BRIDGE_NO_MUX'))
         if a.op == "push":
-            push(bridge, a.src, a.dst, a.max_chunks, yes_overwrite=a.yes_overwrite)
+            push(bridge, a.src, a.dst, a.max_chunks, yes_overwrite=a.yes_overwrite,
+                 compress=not a.no_compress, grant_token=a.grant_token)
         else:
-            pull(bridge, a.src, a.dst, a.max_chunks)
+            pull(bridge, a.src, a.dst, a.max_chunks, compress=not a.no_compress)
     except (RuntimeError, ValueError, OSError) as e:
         sys.exit(f"error: {e}")

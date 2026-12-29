@@ -1,4 +1,4 @@
-# agent-bridge uitree v2.1.3 - read a window's UI Automation control tree
+# agent-bridge uitree v2.2.0 - read a window's UI Automation control tree
 # as structured JSON (read-only). Replaces most screenshots for acceptance.
 # Sensitive read: returns control names/titles of arbitrary windows and is
 # NOT bounded by readRoots; there is no human-confirmation gate in the
@@ -34,7 +34,7 @@ function Fail-Uitree([string]$code, [string]$message, [string]$auditResult,
   $json = Out-Json ([ordered]@{tool='uitree'; version=$Version; ok=$false;
     error=$code; message=$message})
   $wrote = $false
-  if ($ResultPath -and (Test-StatePath $ResultPath)) {
+  if ($ResultPath -and (Test-ResultPath $ResultPath 'uitree')) {
     Write-ResultJson $ResultPath $json; $wrote = $true
   } else { $json }
   # Dispatched runs are audited by the outer process with the result
@@ -49,7 +49,7 @@ trap {
   $json = Out-Json ([ordered]@{tool='uitree'; version=$Version; ok=$false;
     error='internal_error'; message=$msg})
   $wrote = $false
-  if ($ResultPath -and (Test-StatePath $ResultPath)) {
+  if ($ResultPath -and (Test-ResultPath $ResultPath 'uitree')) {
     try { Write-ResultJson $ResultPath $json; $wrote = $true } catch { }
   }
   if (-not $wrote) { $json }
@@ -73,8 +73,8 @@ if ($ArgsFile) {
     if ($a.PSObject.Properties.Name -contains 'MaxNodes') { $MaxNodes = [int]$a.MaxNodes }
   } catch { Fail-Uitree 'bad_args' "dispatch args invalid: $($_.Exception.Message)" 'denied:bad_args' }
 }
-if ($ResultPath -and -not (Test-StatePath $ResultPath)) {
-  Fail-Uitree 'bad_result_path' 'result path must be inside .state' 'denied:bad_result_path'
+if ($ResultPath -and -not (Test-ResultPath $ResultPath 'uitree')) {
+  Fail-Uitree 'bad_result_path' 'result path must be a tool-owned uitree-<32hex>.json directly inside .state (ledger/state names are refused)' 'denied:bad_result_path'
 }
 $cfg = Get-BridgeConfig
 if (-not $cfg) {

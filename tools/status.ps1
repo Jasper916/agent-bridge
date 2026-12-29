@@ -1,4 +1,4 @@
-# agent-bridge status v2.1.3 - structured system status as JSON (read-only).
+# agent-bridge status v2.2.0 - structured system status as JSON (read-only).
 # Sensitive read: exposes hostname and listening ports; see README.
 param([switch]$SelfTest)
 . (Join-Path $PSScriptRoot 'common.ps1')
@@ -29,7 +29,7 @@ foreach ($n in @('sshd','Tailscale')) {
   $svcs[$n] = if ($s) { $s.Status.ToString() } else { 'not-found' }
 }
 Write-Audit 'status' 'query' @{} 'ok'
-Out-Json ([ordered]@{
+Out-Json (Add-ConfigWarnings ([ordered]@{
   tool='status'; version=$Version; ok=$true
   hostname=$env:COMPUTERNAME
   time=(Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
@@ -42,4 +42,4 @@ Out-Json ([ordered]@{
   listeningPorts=$listen
   listeningUdpPorts=$listenUdp
   services=$svcs
-})
+}) $cfg)
